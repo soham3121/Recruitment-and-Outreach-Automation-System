@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Browser session & cookies
+session.json
+
+# Candidate resumes, profiles, and personal recruiter data
+clients/*
+!clients/.gitkeep
+recruiters.csv
+email_sent_history.csv
+analytics_report.html
+
+# Temporary files, locks, and logs
+scratch/*
+!scratch/.gitkeep
+*.log
+*.lock
+*.tmp
+
+# Python artifacts & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
