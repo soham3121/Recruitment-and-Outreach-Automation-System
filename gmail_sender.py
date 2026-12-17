@@ -38,6 +38,7 @@ logger = get_logger("gmail_sender")
 GMAIL_SMTP_HOST = "smtp.gmail.com"
 GMAIL_STARTTLS_PORT = 587
 GMAIL_SSL_PORT = 465
+MIN_LIVE_SEND_DELAY_SECONDS = 5.0
 
 
 class GmailDispatchError(RuntimeError):
@@ -139,7 +140,11 @@ def build_outreach_body(
     email = str(candidate_profile.get("email", "")).strip()
     linkedin = str(candidate_profile.get("linkedin", "")).strip()
 
-    ref_line = f"regarding your LinkedIn post ({post_url})" if post_url.strip() else "regarding your recent LinkedIn requirement"
+    ref_line = (
+        f"regarding your LinkedIn post ({post_url})"
+        if post_url.strip()
+        else "regarding your recent LinkedIn requirement"
+    )
     lines = [
         greeting,
         "",
@@ -244,7 +249,6 @@ def build_mime_email(
         if not attachment_path.exists() or not attachment_path.is_file():
             raise GmailDispatchError(f"Attachment file not found: {attachment_path}")
         raw_name = attachment_filename or attachment_path.name
-        # Guarantee ASCII-only filename to prevent Gmail 'noname' attachment rendering
         ascii_name = raw_name.encode("ascii", "ignore").decode("ascii").strip() or "Resume.pdf"
 
         part = MIMEBase("application", "pdf")
@@ -258,13 +262,75 @@ def build_mime_email(
     return msg, envelope, message_id
 
 
+def _close_smtp_quietly(server: smtplib.SMTP | None) -> None:
+    """Safely quit/close an SMTP client without raising on an already-disconnected socket."""
+    if server is None:
+        return
+    try:
+        server.quit()
+    except Exception:
+        try:
+            server.close()
+        except Exception:
+            pass
+
+
+def _send_via_starttls(
+    sender_email: str,
+    app_password: str,
+    envelope_recipients: list[str],
+    raw_bytes: bytes,
+    ssl_context: ssl.SSLContext,
+    timeout_seconds: float,
+) -> None:
+    server: smtplib.SMTP | None = None
+    try:
+        server = smtplib.SMTP(
+            GMAIL_SMTP_HOST,
+            GMAIL_STARTTLS_PORT,
+            local_hostname="localhost",
+            timeout=timeout_seconds,
+        )
+        server.ehlo()
+        server.starttls(context=ssl_context)
+        server.ehlo()
+        server.login(sender_email, app_password)
+        server.sendmail(sender_email, envelope_recipients, raw_bytes)
+    finally:
+        _close_smtp_quietly(server)
+
+
+def _send_via_ssl(
+    sender_email: str,
+    app_password: str,
+    envelope_recipients: list[str],
+    raw_bytes: bytes,
+    ssl_context: ssl.SSLContext,
+    timeout_seconds: float,
+) -> None:
+    ssl_server: smtplib.SMTP_SSL | None = None
+    try:
+        ssl_server = smtplib.SMTP_SSL(
+            GMAIL_SMTP_HOST,
+            GMAIL_SSL_PORT,
+            local_hostname="localhost",
+            timeout=timeout_seconds,
+            context=ssl_context,
+        )
+        ssl_server.ehlo()
+        ssl_server.login(sender_email, app_password)
+        ssl_server.sendmail(sender_email, envelope_recipients, raw_bytes)
+    finally:
+        _close_smtp_quietly(ssl_server)
+
+
 def send_mime_message(
     msg: MIMEMultipart,
     envelope_recipients: list[str],
     settings: AppSettings,
     timeout_seconds: float = 30.0,
 ) -> str:
-    """Send a MIME message via Gmail SMTP (587 STARTTLS primary, 465 SSL fallback)."""
+    """Send a MIME message via Gmail SMTP (587 STARTTLS primary, 465 SSL fallback + retry)."""
     config_errors = settings.validate_gmail()
     if config_errors:
         raise GmailDispatchError(" ".join(config_errors))
@@ -272,38 +338,55 @@ def send_mime_message(
     ssl_context = ssl.create_default_context()
     raw_bytes = msg.as_bytes()
     message_id = str(msg.get("Message-ID", "")).strip()
+    last_ssl_exc: Exception | None = None
 
-    try:
-        with smtplib.SMTP(GMAIL_SMTP_HOST, GMAIL_STARTTLS_PORT, timeout=timeout_seconds) as server:
-            server.ehlo()
-            server.starttls(context=ssl_context)
-            server.ehlo()
-            server.login(settings.gmail_email, settings.gmail_app_password)
-            server.sendmail(settings.gmail_email, envelope_recipients, raw_bytes)
-        logger.info("Sent email via STARTTLS (port 587) to %s", msg["To"])
-        return message_id
-    except (OSError, smtplib.SMTPException, TimeoutError) as starttls_exc:
-        logger.warning(
-            "STARTTLS on port 587 failed (%s); falling back to SMTP_SSL on port 465.",
-            starttls_exc,
-        )
+    for attempt in range(1, 3):
+        try:
+            _send_via_starttls(
+                settings.gmail_email,
+                settings.gmail_app_password,
+                envelope_recipients,
+                raw_bytes,
+                ssl_context,
+                timeout_seconds,
+            )
+            logger.info("Sent email via STARTTLS (port 587) to %s", msg["To"])
+            return message_id
+        except smtplib.SMTPAuthenticationError as auth_exc:
+            raise GmailDispatchError(f"Gmail SMTP authentication failed: {auth_exc}") from auth_exc
+        except (OSError, smtplib.SMTPException, TimeoutError) as starttls_exc:
+            logger.warning(
+                "STARTTLS on port 587 failed (attempt %d/2: %s); falling back to SMTP_SSL on port 465.",
+                attempt,
+                starttls_exc,
+            )
 
-    try:
-        with smtplib.SMTP_SSL(
-            GMAIL_SMTP_HOST,
-            GMAIL_SSL_PORT,
-            timeout=timeout_seconds,
-            context=ssl_context,
-        ) as ssl_server:
-            ssl_server.ehlo()
-            ssl_server.login(settings.gmail_email, settings.gmail_app_password)
-            ssl_server.sendmail(settings.gmail_email, envelope_recipients, raw_bytes)
-        logger.info("Sent email via SMTP_SSL (port 465) to %s", msg["To"])
-        return message_id
-    except (OSError, smtplib.SMTPException, TimeoutError) as ssl_exc:
-        raise GmailDispatchError(
-            f"Gmail SMTP dispatch failed on both port 587 and port 465: {ssl_exc}"
-        ) from ssl_exc
+        try:
+            _send_via_ssl(
+                settings.gmail_email,
+                settings.gmail_app_password,
+                envelope_recipients,
+                raw_bytes,
+                ssl_context,
+                timeout_seconds,
+            )
+            logger.info("Sent email via SMTP_SSL (port 465) to %s", msg["To"])
+            return message_id
+        except smtplib.SMTPAuthenticationError as auth_exc:
+            raise GmailDispatchError(f"Gmail SMTP authentication failed: {auth_exc}") from auth_exc
+        except (OSError, smtplib.SMTPException, TimeoutError) as ssl_exc:
+            last_ssl_exc = ssl_exc
+            if attempt < 2:
+                logger.warning(
+                    "SMTP_SSL attempt %d/2 disconnected (%s); waiting 8s before retry...",
+                    attempt,
+                    ssl_exc,
+                )
+                time.sleep(8.0)
+
+    raise GmailDispatchError(
+        f"Gmail SMTP dispatch failed on both port 587 and port 465: {last_ssl_exc}"
+    ) from last_ssl_exc
 
 
 def _prepare_attachment_pdf(
@@ -458,6 +541,7 @@ def send_approved_outreach(
 
     to_process = pending_df.head(cap)
     summary.skipped_limit_count = max(len(pending_df) - len(to_process), 0)
+    send_delay = max(float(settings.email_send_delay_seconds or 0.0), MIN_LIVE_SEND_DELAY_SECONDS)
 
     for idx, (_, row) in enumerate(to_process.iterrows()):
         recruiter_email = normalize_email(str(row["recruiter_email"]))
@@ -565,7 +649,7 @@ def send_approved_outreach(
             summary.failed_count += 1
             summary.errors.append(f"{recruiter_email}: {exc}")
 
-        if idx < len(to_process) - 1 and settings.email_send_delay_seconds > 0:
-            sleep_fn(settings.email_send_delay_seconds)
+        if idx < len(to_process) - 1 and send_delay > 0:
+            sleep_fn(send_delay)
 
     return summary

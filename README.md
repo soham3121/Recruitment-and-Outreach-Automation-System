@@ -72,7 +72,7 @@ python main.py
 ### Menu Options
 1. **Manage Candidate Profiles** — Add, view, update, or delete candidates in `clients/candidates.json`.
 2. **Setup/Test LinkedIn Session** — Opens visible Chromium for manual login/verification and saves `session.json`.
-3. **Search LinkedIn Opportunities** — Searches US 24h C2C posts, filters out bench-marketing/non-US/mismatched roles, and saves pending contacts to `recruiters.csv`.
+3. **Search LinkedIn Opportunities** — Searches US 48h C2C posts, filters out bench-marketing/non-US/mismatched roles, and saves pending contacts to `recruiters.csv`.
 4. **View Extracted Recruiters** — Inspect scraped records filtered by status.
 5. **Customize Candidate Resume** — Tailor a `.docx` or `.pdf` resume to a job description using AI without fabricating experience.
 6. **Preview Outreach Emails (TEST Mode)** — Inspect recipients, subjects, bodies, and attachment filenames without sending emails.

@@ -353,6 +353,7 @@ def handle_search_linkedin(settings: AppSettings) -> None:
                 + res.filtered_bench
                 + res.filtered_domain_mismatch
                 + res.filtered_irrelevant
+                + res.filtered_too_old
             )
             summary_table.add_row(
                 CLIENTS[key].get("name", key),
