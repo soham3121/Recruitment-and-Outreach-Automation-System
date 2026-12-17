@@ -5,6 +5,8 @@ from __future__ import annotations
 import smtplib
 import ssl
 import time
+import html
+import re
 from dataclasses import dataclass, field
 from email import encoders
 from email.mime.base import MIMEBase
@@ -124,6 +126,7 @@ def build_outreach_body(
     role: str,
     hook_sentence: str,
     post_url: str = "",
+    job_description: str = "",
 ) -> str:
     """Compose a personalized C2C outreach email body."""
     clean_recruiter = " ".join((recruiter_name or "").split())
@@ -148,8 +151,7 @@ def build_outreach_body(
     lines = [
         greeting,
         "",
-        f"I am reaching out {ref_line} for the {role} C2C opportunity.",
-        hook_sentence,
+        f"I am reaching out {ref_line} for the {role} C2C opportunity. {hook_sentence}",
         "",
         "Candidate Snapshot:",
         f"- Name: {name}",
@@ -163,16 +165,43 @@ def build_outreach_body(
     if linkedin:
         lines.append(f"- LinkedIn: {linkedin}")
 
+    if job_description.strip():
+        lines.extend(["", "Complete Job Description:", job_description.strip()])
+
     lines.extend(
         [
             "",
-            "Please find the tailored resume attached for your review. Let me know a good time to connect.",
+            "Please find the tailored resume attached for your review. The candidate is available for an immediate interview. Please feel free to reach out if you require any additional information.",
             "",
             "Best regards,",
             name or "Recruitment Team",
+            phone,
+            email,
+            "Submitted via JP IT Staffing",
         ]
     )
     return "\n".join(lines)
+
+
+def _build_outreach_html(body: str, keywords: list[str]) -> str:
+    """Render the plain-text body as HTML and bold matched terms in its opening pitch."""
+    lines = body.splitlines()
+    paragraphs: list[str] = []
+    opening_pattern = re.compile(r"^(I am reaching out .+)$", re.DOTALL)
+    for line in lines:
+        if not line.strip():
+            continue
+        escaped = html.escape(line)
+        if opening_pattern.match(line):
+            for keyword in sorted(set(keywords), key=len, reverse=True):
+                escaped = re.sub(
+                    re.escape(html.escape(keyword)),
+                    lambda match: f"<strong>{match.group(0)}</strong>",
+                    escaped,
+                    flags=re.IGNORECASE,
+                )
+        paragraphs.append(f"<p>{escaped}</p>")
+    return "<html><body>" + "\n".join(paragraphs) + "</body></html>"
 
 
 def build_timestamped_attachment_name(candidate_name: str, suffix: str = ".pdf") -> str:
@@ -204,6 +233,16 @@ def build_recipient_routing(
         seen.add(lead_email)
 
     bcc_list: list[str] = []
+    fixed_cc = normalize_email("kim@jpitstaffing.com")
+    if fixed_cc not in seen:
+        cc_list.append(fixed_cc)
+        seen.add(fixed_cc)
+
+    fixed_bcc = normalize_email("joyal@jpitstaffing.com")
+    if fixed_bcc not in seen:
+        bcc_list.append(fixed_bcc)
+        seen.add(fixed_bcc)
+
     admin_email = normalize_email(settings.admin_bcc_email)
     if admin_email and admin_email not in seen:
         bcc_list.append(admin_email)
@@ -224,6 +263,7 @@ def build_mime_email(
     attachment_filename: str | None = None,
     in_reply_to: str | None = None,
     references: str | None = None,
+    html_body: str | None = None,
 ) -> tuple[MIMEMultipart, list[str], str]:
     """Build a standards-compliant MIME message with Message-ID, optional threading, and ASCII attachment."""
     msg = MIMEMultipart()
@@ -243,7 +283,13 @@ def build_mime_email(
     if references and references.strip():
         msg["References"] = _sanitize_header_text(references)
 
-    msg.attach(MIMEText(body, "plain", "utf-8"))
+    if html_body:
+        alternative = MIMEMultipart("alternative")
+        alternative.attach(MIMEText(body, "plain", "utf-8"))
+        alternative.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(alternative)
+    else:
+        msg.attach(MIMEText(body, "plain", "utf-8"))
 
     if attachment_path is not None:
         if not attachment_path.exists() or not attachment_path.is_file():
@@ -472,6 +518,7 @@ def preview_outreach(
             role=role,
             hook_sentence=hook,
             post_url=str(row["post_url"]),
+            job_description=jd,
         )
         to_addr, cc_list, bcc_list, _ = build_recipient_routing(
             str(row["recruiter_email"]), candidate_profile, settings
@@ -562,6 +609,7 @@ def send_approved_outreach(
             role=role,
             hook_sentence=hook,
             post_url=post_url,
+            job_description=jd,
         )
         to_addr, cc_list, bcc_list, _ = build_recipient_routing(
             recruiter_email, candidate_profile, settings
@@ -585,6 +633,7 @@ def send_approved_outreach(
                 bcc_addrs=bcc_list,
                 subject=subject,
                 body=body,
+                html_body=_build_outreach_html(body, keywords),
                 attachment_path=pdf_path,
                 attachment_filename=attachment_name,
             )
