@@ -58,6 +58,7 @@ A modular Python CLI application that automates US Corp-to-Corp (C2C) recruitmen
    - `GMAIL_EMAIL` and `GMAIL_APP_PASSWORD` (Google Account 2-Step Verification App Password)
    - At least one AI key: `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`
    - Optional `TEAM_LEAD_EMAIL`, `ADMIN_BCC_EMAIL`, `DAILY_EMAIL_LIMIT`, `FOLLOWUP_DAYS`
+   - Optional human-pacing LinkedIn limits: `LINKEDIN_MAX_POSTS_PER_RUN` (default `20`, recommended `15–25`), `LINKEDIN_MIN_DELAY_SECONDS` (`1.2`), `LINKEDIN_MAX_DELAY_SECONDS` (`3.2`), `LINKEDIN_ROLE_COOLDOWN_SECONDS` (`6.0`)
 
 ---
 
@@ -72,7 +73,7 @@ python main.py
 ### Menu Options
 1. **Manage Candidate Profiles** — Add, view, update, or delete candidates in `clients/candidates.json`.
 2. **Setup/Test LinkedIn Session** — Opens visible Chromium for manual login/verification and saves `session.json`.
-3. **Search LinkedIn Opportunities** — Searches US 48h C2C posts, filters out bench-marketing/non-US/mismatched roles, and saves pending contacts to `recruiters.csv`.
+3. **Search LinkedIn Opportunities** — Searches US 48h C2C posts with human-paced delays and a configurable per-session post visit cap (default `20`, recommended `15–25`), filters out bench-marketing/non-US/mismatched roles, and saves pending contacts to `recruiters.csv`.
 4. **View Extracted Recruiters** — Inspect scraped records filtered by status.
 5. **Customize Candidate Resume** — Tailor a `.docx` or `.pdf` resume to a job description using AI without fabricating experience.
 6. **Preview Outreach Emails (TEST Mode)** — Inspect recipients, subjects, bodies, and attachment filenames without sending emails.

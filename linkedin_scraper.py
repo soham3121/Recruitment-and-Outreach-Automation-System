@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import random
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -38,6 +40,10 @@ logger = get_logger("linkedin_scraper")
 
 US_GEO_URN = "103644278"
 DEFAULT_POST_MAX_AGE_HOURS = 48
+DEFAULT_MAX_POSTS_PER_SESSION = 20
+DEFAULT_MIN_ACTION_DELAY_S = 1.2
+DEFAULT_MAX_ACTION_DELAY_S = 3.2
+DEFAULT_ROLE_COOLDOWN_S = 6.0
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 _DESKTOP_USER_AGENT = (
@@ -194,6 +200,15 @@ class ScraperAccessError(RuntimeError):
 
 class JobOpportunityProvider(ABC):
     """Provider interface for searching & extracting C2C job opportunities."""
+
+    def close(self) -> None:
+        """Release any held browser or network resources."""
+
+    def __enter__(self) -> "JobOpportunityProvider":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
 
     @abstractmethod
     def search_role(
@@ -718,12 +733,156 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         scroll_iterations: int = 10,
         page_timeout_ms: int = 25000,
         max_post_age_hours: int = DEFAULT_POST_MAX_AGE_HOURS,
+        max_posts_per_session: int = DEFAULT_MAX_POSTS_PER_SESSION,
+        min_delay_seconds: float = DEFAULT_MIN_ACTION_DELAY_S,
+        max_delay_seconds: float = DEFAULT_MAX_ACTION_DELAY_S,
+        role_cooldown_seconds: float = DEFAULT_ROLE_COOLDOWN_S,
+        warmup_feed: bool = True,
     ) -> None:
         self.session_path = session_path
         self.headless = headless
         self.scroll_iterations = max(scroll_iterations, 1)
         self.page_timeout_ms = page_timeout_ms
         self.max_post_age_hours = max(max_post_age_hours, 1)
+        self.max_posts_per_session = max(max_posts_per_session, 1)
+        self.min_delay_seconds = max(min_delay_seconds, 0.0)
+        self.max_delay_seconds = max(max_delay_seconds, self.min_delay_seconds)
+        self.role_cooldown_seconds = max(role_cooldown_seconds, 0.0)
+        self.warmup_feed = warmup_feed
+
+        self._playwright_cm: Any | None = None
+        self._playwright: Any | None = None
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
+        self._network_payloads: list[str] = []
+        self._context_depth: int = 0
+        self._posts_visited: int = 0
+        self._searches_executed: int = 0
+        self._role_post_cap: int | None = None
+        self._warmed_up: bool = False
+
+    def remaining_post_budget(self) -> int:
+        """Return remaining posts allowed to be visited in this session."""
+        return max(self.max_posts_per_session - self._posts_visited, 0)
+
+    def prepare_role_budget(self, remaining_roles: int) -> int:
+        """Allocate a balanced per-role post cap from the remaining session budget."""
+        remaining = self.remaining_post_budget()
+        if remaining <= 0:
+            self._role_post_cap = 0
+            return 0
+        cap = max(1, math.ceil(remaining / max(remaining_roles, 1)))
+        self._role_post_cap = cap
+        return cap
+
+    def reset_session_budget(self) -> None:
+        """Reset visited-post counters for a fresh session."""
+        self._posts_visited = 0
+        self._searches_executed = 0
+        self._role_post_cap = None
+
+    def __enter__(self) -> "PlaywrightLinkedInProvider":
+        self._context_depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._context_depth = max(self._context_depth - 1, 0)
+        if self._context_depth == 0:
+            self.close()
+
+    def close(self) -> None:
+        """Close the shared Playwright browser context cleanly."""
+        if self._context is not None:
+            try:
+                self._context.close()
+            except PlaywrightError:
+                pass
+            self._context = None
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except PlaywrightError:
+                pass
+            self._browser = None
+        if self._playwright_cm is not None:
+            try:
+                self._playwright_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._playwright_cm = None
+            self._playwright = None
+        self._page = None
+        self._warmed_up = False
+        self._network_payloads.clear()
+
+    def _human_sleep(self, page: Page, min_s: float, max_s: float) -> None:
+        """Pause for a randomized human-like duration (in seconds)."""
+        lo = max(min_s, 0.0)
+        hi = max(max_s, lo)
+        delay_ms = int(random.uniform(lo, hi) * 1000)
+        if delay_ms > 0:
+            page.wait_for_timeout(delay_ms)
+
+    def _capture_network_response(self, resp: Response) -> None:
+        if len(self._network_payloads) >= 120:
+            return
+        url = resp.url.lower()
+        if "linkedin.com" not in url:
+            return
+        try:
+            if resp.status == 200:
+                ct = (resp.headers.get("content-type") or "").lower()
+                if any(k in ct for k in ("json", "text", "javascript", "component", "octet")):
+                    body = resp.text()
+                    if body and ("activity" in body or "ugcpost" in body or "117,114,110" in body):
+                        self._network_payloads.append(body)
+        except Exception:
+            pass
+
+    def _ensure_session(self) -> Page:
+        """Start or reuse a single Chromium session and optionally warm up on the LinkedIn feed."""
+        if self._page is not None and not self._page.is_closed():
+            return self._page
+
+        self._playwright_cm = sync_playwright()
+        self._playwright = self._playwright_cm.__enter__()
+        self._browser = self._playwright.chromium.launch(
+            headless=self.headless,
+            args=_CHROMIUM_STEALTH_ARGS,
+        )
+        self._context = self._browser.new_context(
+            storage_state=str(self.session_path),
+            permissions=["clipboard-read", "clipboard-write"],
+            viewport={"width": 1366, "height": 768},
+            user_agent=_DESKTOP_USER_AGENT,
+            locale="en-US",
+            timezone_id="America/New_York",
+        )
+        self._context.add_init_script(_STEALTH_INIT_SCRIPT)
+        self._page = self._context.new_page()
+        self._page.on("response", self._capture_network_response)
+
+        if self.warmup_feed and not self._warmed_up:
+            self._page.goto(
+                "https://www.linkedin.com/feed/",
+                wait_until="domcontentloaded",
+                timeout=self.page_timeout_ms,
+            )
+            self._human_sleep(self._page, 2.0, 3.8)
+            feed_url = self._page.url
+            if is_challenge_url(feed_url):
+                raise ScraperAccessError(
+                    "LinkedIn presented a security verification checkpoint. "
+                    "Stopping without bypassing; please verify manually via Option 2."
+                )
+            if not is_authenticated_url(feed_url):
+                raise ScraperAccessError(
+                    "LinkedIn session expired (redirected to login). Re-authenticate via Option 2."
+                )
+            self._warmed_up = True
+
+        return self._page
 
     def _collect_page_payload_chunks(self, page: Page, network_payloads: list[str]) -> list[str]:
         """Combine captured XHR/RSC responses with normalized inline <script> and <code> flight chunks."""
@@ -983,9 +1142,14 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 "async () => { window.__c2cCopiedText = ''; "
                 "try { await navigator.clipboard.writeText(''); } catch (e) {} }"
             )
+            try:
+                menu_btn.hover(timeout=2000)
+                self._human_sleep(page, 0.15, 0.35)
+            except PlaywrightError:
+                pass
             menu_btn.click(timeout=2500)
             menu_opened = True
-            page.wait_for_timeout(300)
+            self._human_sleep(page, 0.35, 0.65)
 
             copy_candidates = page.get_by_text(
                 re.compile(r"^\s*Copy link(?: to post)?\s*$", re.IGNORECASE)
@@ -995,6 +1159,11 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 cand = copy_candidates.nth(idx)
                 try:
                     if cand.is_visible():
+                        try:
+                            cand.hover(timeout=1500)
+                            self._human_sleep(page, 0.12, 0.28)
+                        except PlaywrightError:
+                            pass
                         cand.click(timeout=2500, force=True)
                         clicked_copy = True
                         menu_opened = False
@@ -1072,26 +1241,81 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
             return f"https://www.linkedin.com/feed/update/urn:li:{kind}:{encoded_match.group(2)}/"
         return ""
 
-    def _expand_see_more_buttons(self, page: Page) -> None:
-        """Click visible 'See more' / '...more' buttons on loaded post cards."""
+    def _expand_card_see_more(self, page: Page, card_locator: Any) -> None:
+        """Expand 'See more' / '...more' on a single card with natural hover & pause."""
         try:
-            buttons = page.locator(
+            btn = card_locator.locator(
                 "button:has-text('see more'), button:has-text('See more'), "
                 "button:has-text('…more'), [data-view-name='feed-see-more-button']"
-            )
-            count = min(buttons.count(), 30)
-            for idx in range(count):
-                btn = buttons.nth(idx)
+            ).first
+            if btn.count() > 0 and btn.is_visible():
                 try:
-                    if btn.is_visible():
-                        btn.click(timeout=1500)
+                    btn.hover(timeout=1500)
+                    self._human_sleep(page, 0.15, 0.35)
                 except PlaywrightError:
-                    continue
+                    pass
+                btn.click(timeout=1500)
+                self._human_sleep(page, 0.35, 0.75)
         except PlaywrightError:
             pass
 
-    def _collect_pinned_post_cards(self, page: Page) -> list[tuple[str, str, Any]]:
-        """Collect innermost post cards and stamp each DOM node with a stable data-c2c-card-idx."""
+    def _count_visible_cards(self, page: Page) -> int:
+        """Count currently loaded post cards matching POST_CARD_SELECTORS."""
+        selectors_js = json.dumps(list(POST_CARD_SELECTORS))
+        try:
+            return int(
+                page.evaluate(
+                    f"""() => {{
+                        for (const sel of {selectors_js}) {{
+                            const found = document.querySelectorAll(sel);
+                            if (found.length > 0) return found.length;
+                        }}
+                        return 0;
+                    }}"""
+                )
+            )
+        except PlaywrightError:
+            return 0
+
+    def _human_scroll_results(self, page: Page, target_card_count: int) -> None:
+        """Scroll gradually like a human reader until enough cards load or iterations finish."""
+        last_height = 0
+        stagnant_steps = 0
+
+        for _ in range(self.scroll_iterations):
+            if target_card_count > 0 and self._count_visible_cards(page) >= target_card_count:
+                break
+
+            burst_steps = random.randint(2, 3)
+            for _ in range(burst_steps):
+                page.mouse.wheel(0, random.randint(360, 680))
+                self._human_sleep(page, 0.09, 0.22)
+
+            # Occasional small upward glance like a human re-reading
+            if random.random() < 0.18:
+                page.mouse.wheel(0, -random.randint(70, 150))
+                self._human_sleep(page, 0.15, 0.35)
+
+            self._human_sleep(page, self.min_delay_seconds, self.max_delay_seconds)
+
+            try:
+                cur_height = int(page.evaluate("() => document.body ? document.body.scrollHeight : 0"))
+            except PlaywrightError:
+                cur_height = 0
+            if cur_height <= last_height:
+                stagnant_steps += 1
+                if stagnant_steps >= 2:
+                    break
+            else:
+                stagnant_steps = 0
+            last_height = cur_height
+
+    def _collect_pinned_post_cards(
+        self,
+        page: Page,
+        limit: int | None = None,
+    ) -> list[Any]:
+        """Pin innermost post cards with data-c2c-card-idx and return locators up to limit."""
         combined = ", ".join(POST_CARD_SELECTORS)
         try:
             page.wait_for_selector(combined, timeout=min(self.page_timeout_ms, 10000))
@@ -1099,8 +1323,11 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
             pass
 
         selectors_js = json.dumps(list(POST_CARD_SELECTORS))
-        raw_cards: list[dict[str, Any]] = page.evaluate(
+        pinned_indices: list[int] = page.evaluate(
             f"""() => {{
+                for (const old of document.querySelectorAll('[data-c2c-card-idx]')) {{
+                    old.removeAttribute('data-c2c-card-idx');
+                }}
                 const selectors = {selectors_js};
                 let chosen = [];
                 for (const sel of selectors) {{
@@ -1129,7 +1356,7 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                     }}
                 }}
 
-                const results = [];
+                const indices = [];
                 const seen = new Set();
                 chosen.forEach((el) => {{
                     const text = (el.innerText || '').trim();
@@ -1138,20 +1365,16 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                     if (seen.has(fp)) return;
                     seen.add(fp);
 
-                    const idx = results.length;
+                    const idx = indices.length;
                     el.setAttribute('data-c2c-card-idx', String(idx));
-                    results.push({{ idx, html: el.outerHTML, text }});
+                    indices.push(idx);
                 }});
-                return results;
+                return indices;
             }}"""
         )
 
-        card_items: list[tuple[str, str, Any]] = []
-        for item in raw_cards or []:
-            idx = item["idx"]
-            loc = page.locator(f'[data-c2c-card-idx="{idx}"]').first
-            card_items.append((item["html"], item["text"], loc))
-        return card_items
+        capped_indices = (pinned_indices or [])[:limit] if limit is not None else (pinned_indices or [])
+        return [page.locator(f'[data-c2c-card-idx="{idx}"]').first for idx in capped_indices]
 
     def _save_debug_snapshot(self, page: Page) -> None:
         """Persist the latest search HTML under scratch/ when 0 cards are detected."""
@@ -1170,7 +1393,7 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         exclusion_keywords: Iterable[str] | None = None,
         recruiters_path: Path | None = None,
     ) -> ScrapeSummary:
-        """Execute search, extract cards, filter strictly, and persist pending recruiters."""
+        """Execute human-paced search, extract cards within session budget, filter, and save."""
         summary = ScrapeSummary(role=role)
 
         if not self.session_path.exists():
@@ -1178,156 +1401,179 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 f"LinkedIn session not found at {self.session_path.name}. Run Option 2 first."
             )
 
+        remaining_budget = self.remaining_post_budget()
+        if remaining_budget <= 0:
+            msg = (
+                f"Reached session cap of {self.max_posts_per_session} posts visited; "
+                f"skipping '{role}' to preserve human-like pacing."
+            )
+            logger.info(msg)
+            summary.warnings.append(msg)
+            self._role_post_cap = None
+            return summary
+
+        effective_limit = (
+            min(remaining_budget, self._role_post_cap)
+            if self._role_post_cap is not None
+            else remaining_budget
+        )
+
         query = build_search_query(role, exclusion_keywords)
         search_url = build_search_url(query, include_geo_urn=False)
         logger.info(
-            "Searching LinkedIn for role '%s' using US %dh filter.",
+            "Searching LinkedIn for role '%s' (US %dh filter, visit budget %d/%d).",
             role,
             self.max_post_age_hours,
+            effective_limit,
+            self.max_posts_per_session,
         )
 
-        browser: Browser | None = None
-        context: BrowserContext | None = None
         records_to_save: list[dict[str, str]] = []
-        network_payloads: list[str] = []
-
-        def _capture_response(resp: Response) -> None:
-            if len(network_payloads) >= 120:
-                return
-            url = resp.url.lower()
-            if "linkedin.com" not in url:
-                return
-            try:
-                if resp.status == 200:
-                    ct = (resp.headers.get("content-type") or "").lower()
-                    if any(k in ct for k in ("json", "text", "javascript", "component", "octet")):
-                        body = resp.text()
-                        if body and ("activity" in body or "ugcpost" in body or "117,114,110" in body):
-                            network_payloads.append(body)
-            except Exception:
-                pass
 
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=self.headless, args=_CHROMIUM_STEALTH_ARGS)
-                context = browser.new_context(
-                    storage_state=str(self.session_path),
-                    permissions=["clipboard-read", "clipboard-write"],
-                    viewport={"width": 1366, "height": 768},
-                    user_agent=_DESKTOP_USER_AGENT,
+            page = self._ensure_session()
+            if self._searches_executed > 0 and self.role_cooldown_seconds > 0:
+                self._human_sleep(
+                    page,
+                    self.role_cooldown_seconds * 0.75,
+                    self.role_cooldown_seconds * 1.35,
                 )
-                context.add_init_script(_STEALTH_INIT_SCRIPT)
-                page = context.new_page()
-                page.on("response", _capture_response)
-                page.goto(search_url, wait_until="domcontentloaded", timeout=self.page_timeout_ms)
-                page.wait_for_timeout(3000)
 
-                current_url = page.url
-                if is_challenge_url(current_url):
-                    raise ScraperAccessError(
-                        "LinkedIn presented a security verification checkpoint. "
-                        "Stopping without bypassing; please verify manually via Option 2."
-                    )
-                if not is_authenticated_url(current_url):
-                    raise ScraperAccessError(
-                        "LinkedIn session expired (redirected to login). Re-authenticate via Option 2."
-                    )
+            self._network_payloads.clear()
+            page.goto(search_url, wait_until="domcontentloaded", timeout=self.page_timeout_ms)
+            self._searches_executed += 1
+            self._human_sleep(page, 2.4, 4.6)
 
-                for _ in range(self.scroll_iterations):
-                    self._expand_see_more_buttons(page)
-                    page.mouse.wheel(0, 2200)
-                    page.wait_for_timeout(1500)
+            current_url = page.url
+            if is_challenge_url(current_url):
+                raise ScraperAccessError(
+                    "LinkedIn presented a security verification checkpoint. "
+                    "Stopping without bypassing; please verify manually via Option 2."
+                )
+            if not is_authenticated_url(current_url):
+                raise ScraperAccessError(
+                    "LinkedIn session expired (redirected to login). Re-authenticate via Option 2."
+                )
 
-                self._expand_see_more_buttons(page)
-                payload_chunks = self._collect_page_payload_chunks(page, network_payloads)
+            self._human_scroll_results(page, target_card_count=effective_limit)
 
-                card_items = self._collect_pinned_post_cards(page)
-                if not card_items:
-                    self._save_debug_snapshot(page)
+            card_locators = self._collect_pinned_post_cards(page, limit=effective_limit)
+            if not card_locators:
+                self._save_debug_snapshot(page)
+                summary.warnings.append(
+                    f"No post cards matched on {page.url} (saved snapshot to scratch/debug_last_search.html)."
+                )
+                return summary
+
+            payload_chunks = self._collect_page_payload_chunks(page, self._network_payloads)
+            used_urls: set[str] = set()
+            consecutive_old_cards = 0
+
+            for card_locator in card_locators:
+                if self.remaining_post_budget() <= 0:
                     summary.warnings.append(
-                        f"No post cards matched on {page.url} (saved snapshot to scratch/debug_last_search.html)."
+                        f"Stopped at session post visit limit ({self.max_posts_per_session}) "
+                        "to keep browsing within human guidelines."
                     )
-                    return summary
+                    break
 
-                used_urls: set[str] = set()
-                for card_html, card_text, card_locator in card_items:
-                    summary.cards_scanned += 1
-                    if not is_within_post_age(
-                        card_text,
-                        max_age_hours=self.max_post_age_hours,
-                        card_html=card_html,
-                    ):
-                        summary.filtered_too_old += 1
-                        continue
-
-                    emails = extract_emails(card_text, card_html)
-                    if not emails:
-                        continue
-                    summary.emails_extracted += len(emails)
-
-                    decision = matches_strict_filter(
-                        card_text,
-                        target_roles=target_roles,
-                        exclusion_keywords=exclusion_keywords,
+                try:
+                    card_locator.evaluate(
+                        "el => el.scrollIntoView({behavior: 'smooth', block: 'center', inline: 'nearest'})"
                     )
-                    if not decision.accepted:
-                        if "bench" in decision.reason.lower():
-                            summary.filtered_bench += 1
-                        elif "usa" in decision.reason.lower():
-                            summary.filtered_non_usa += 1
-                        elif decision.status == "mismatched_role":
-                            summary.filtered_domain_mismatch += 1
-                        else:
-                            summary.filtered_irrelevant += 1
-                        continue
+                except PlaywrightError:
+                    pass
+                self._human_sleep(page, self.min_delay_seconds, self.max_delay_seconds)
+                self._expand_card_see_more(page, card_locator)
 
-                    post_url = self._extract_urn_post_url(card_locator)
-                    if not post_url:
-                        post_url = self._fallback_post_url_from_html(card_html)
-                    if not post_url:
-                        post_url = _extract_post_url_from_payloads(
-                            payload_chunks, card_html, card_text, emails, used_urls=used_urls
+                try:
+                    card_html = str(card_locator.evaluate("el => el.outerHTML") or "")
+                    card_text = card_locator.inner_text(timeout=3000)
+                except PlaywrightError:
+                    continue
+
+                self._posts_visited += 1
+                summary.cards_scanned += 1
+
+                if not is_within_post_age(
+                    card_text,
+                    max_age_hours=self.max_post_age_hours,
+                    card_html=card_html,
+                ):
+                    summary.filtered_too_old += 1
+                    consecutive_old_cards += 1
+                    if consecutive_old_cards >= 3:
+                        logger.info(
+                            "Stopping early on '%s' after 3 consecutive posts older than %dh.",
+                            role,
+                            self.max_post_age_hours,
                         )
-                    if not post_url:
-                        post_url = self._copy_card_post_url(page, card_locator)
+                        break
+                    continue
+                consecutive_old_cards = 0
 
-                    if post_url:
-                        used_urls.add(post_url)
+                emails = extract_emails(card_text, card_html)
+                if not emails:
+                    continue
+                summary.emails_extracted += len(emails)
 
-                    recruiter_name = _extract_recruiter_name_from_card_html(card_html)
-                    stamp = current_timestamp()
+                decision = matches_strict_filter(
+                    card_text,
+                    target_roles=target_roles,
+                    exclusion_keywords=exclusion_keywords,
+                )
+                if not decision.accepted:
+                    if "bench" in decision.reason.lower():
+                        summary.filtered_bench += 1
+                    elif "usa" in decision.reason.lower():
+                        summary.filtered_non_usa += 1
+                    elif decision.status == "mismatched_role":
+                        summary.filtered_domain_mismatch += 1
+                    else:
+                        summary.filtered_irrelevant += 1
+                    continue
 
-                    for email_addr in emails:
-                        records_to_save.append(
-                            {
-                                "recruiter_name": recruiter_name,
-                                "recruiter_email": email_addr,
-                                "role": role,
-                                "post_url": post_url,
-                                "job_description": " ".join(card_text.split()),
-                                "email_sent_status": "pending",
-                                "timestamp": stamp,
-                            }
-                        )
-                    summary.accepted_count += len(emails)
+                post_url = self._extract_urn_post_url(card_locator)
+                if not post_url:
+                    post_url = self._fallback_post_url_from_html(card_html)
+                if not post_url:
+                    post_url = _extract_post_url_from_payloads(
+                        payload_chunks, card_html, card_text, emails, used_urls=used_urls
+                    )
+                if not post_url:
+                    post_url = self._copy_card_post_url(page, card_locator)
+
+                if post_url:
+                    used_urls.add(post_url)
+
+                recruiter_name = _extract_recruiter_name_from_card_html(card_html)
+                stamp = current_timestamp()
+
+                for email_addr in emails:
+                    records_to_save.append(
+                        {
+                            "recruiter_name": recruiter_name,
+                            "recruiter_email": email_addr,
+                            "role": role,
+                            "post_url": post_url,
+                            "job_description": " ".join(card_text.split()),
+                            "email_sent_status": "pending",
+                            "timestamp": stamp,
+                        }
+                    )
+                summary.accepted_count += len(emails)
 
         except ScraperAccessError:
+            self.close()
             raise
         except PlaywrightError as exc:
             logger.error("Playwright scraping failure for role '%s': %s", role, exc)
             summary.blocked_reason = f"Playwright extraction error: {exc}"
             return summary
         finally:
-            if context is not None:
-                try:
-                    context.close()
-                except PlaywrightError:
-                    pass
-            if browser is not None:
-                try:
-                    browser.close()
-                except PlaywrightError:
-                    pass
+            self._role_post_cap = None
+            if self._context_depth == 0:
+                self.close()
 
         if records_to_save:
             inserted, skipped = add_recruiter_records(records_to_save, recruiters_path=recruiters_path)
@@ -1342,16 +1588,29 @@ def scrape_candidate_opportunities(
     search_roles: Iterable[str],
     exclusion_keywords: Iterable[str] | None = None,
     recruiters_path: Path | None = None,
+    remaining_session_roles: int | None = None,
 ) -> list[ScrapeSummary]:
-    """Run opportunity search across all target roles for a candidate."""
+    """Run opportunity search across all target roles for a candidate in one shared session."""
     roles = [r.strip() for r in search_roles if r.strip()]
     results: list[ScrapeSummary] = []
-    for role in roles:
-        summary = provider.search_role(
-            role=role,
-            target_roles=roles,
-            exclusion_keywords=exclusion_keywords,
-            recruiters_path=recruiters_path,
-        )
-        results.append(summary)
+    if not roles:
+        return results
+
+    total_remaining = max(remaining_session_roles, len(roles)) if remaining_session_roles else len(roles)
+
+    with provider:
+        for idx, role in enumerate(roles):
+            if hasattr(provider, "remaining_post_budget") and provider.remaining_post_budget() <= 0:
+                logger.info("Session post visit budget exhausted; stopping remaining role searches.")
+                break
+            if hasattr(provider, "prepare_role_budget"):
+                provider.prepare_role_budget(max(total_remaining - idx, 1))
+
+            summary = provider.search_role(
+                role=role,
+                target_roles=roles,
+                exclusion_keywords=exclusion_keywords,
+                recruiters_path=recruiters_path,
+            )
+            results.append(summary)
     return results

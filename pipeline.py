@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -84,72 +85,96 @@ def run_full_pipeline(
             if not session_status.valid:
                 pipeline_result.session_error = session_status.reason
                 return pipeline_result
-        provider = PlaywrightLinkedInProvider(session_path=settings.session_file, headless=True)
+        provider = PlaywrightLinkedInProvider(
+            session_path=settings.session_file,
+            headless=True,
+            max_posts_per_session=settings.linkedin_max_posts_per_run,
+            min_delay_seconds=settings.linkedin_min_delay_seconds,
+            max_delay_seconds=settings.linkedin_max_delay_seconds,
+            role_cooldown_seconds=settings.linkedin_role_cooldown_seconds,
+        )
 
-    for key, profile in CLIENTS.items():
-        cand_name = str(profile.get("name", key)).strip()
-        role_cfg = CANDIDATE_ROLES.get(key, {})
-        cand_res = CandidatePipelineResult(candidate_key=key, candidate_name=cand_name)
+    remaining_session_roles = sum(
+        len([r for r in CANDIDATE_ROLES.get(k, {}).get("search_roles", []) if str(r).strip()])
+        for k in CLIENTS
+    )
 
-        errors, _ = validate_candidate_profile(key, profile, role_cfg)
-        if errors:
-            cand_res.skipped_reason = "; ".join(errors)
-            pipeline_result.candidate_results.append(cand_res)
-            continue
+    with ExitStack() as stack:
+        if provider is not None:
+            stack.enter_context(provider)
 
-        if normalized_mode == "LIVE" and resolve_resume_path(profile) is None:
-            cand_res.skipped_reason = "Resume file not found on disk."
-            pipeline_result.candidate_results.append(cand_res)
-            continue
+        for key, profile in CLIENTS.items():
+            cand_name = str(profile.get("name", key)).strip()
+            role_cfg = CANDIDATE_ROLES.get(key, {})
+            cand_res = CandidatePipelineResult(candidate_key=key, candidate_name=cand_name)
 
-        search_roles = role_cfg.get("search_roles", [])
-        exclusions = role_cfg.get("exclusion_keywords", DEFAULT_EXCLUSION_KEYWORDS)
-
-        if run_scraper and provider is not None and search_roles:
-            try:
-                scrape_summaries = scrape_candidate_opportunities(
-                    provider=provider,
-                    search_roles=search_roles,
-                    exclusion_keywords=exclusions,
-                    recruiters_path=settings.recruiters_csv,
-                )
-                cand_res.scraped_inserted = sum(s.inserted_count for s in scrape_summaries)
-            except Exception as exc:
-                logger.error("Scraper step failed for %s: %s", cand_name, exc)
-                cand_res.errors.append(f"Scrape failed: {exc}")
-
-        if normalized_mode == "TEST":
-            outreach_res = preview_outreach(
-                candidate_key=key,
-                candidate_profile=profile,
-                target_roles=search_roles,
-                settings=settings,
-                limit=limit,
-            )
-            cand_res.eligible_pending = outreach_res.eligible_count
-            cand_res.emails_previewed = len(outreach_res.previews)
-        else:
-            sent_today = count_emails_sent_today(settings.email_history_csv)
-            remaining = max(limit - sent_today, 0)
-            if remaining == 0:
-                cand_res.skipped_reason = f"Global daily limit ({limit}) reached."
+            errors, _ = validate_candidate_profile(key, profile, role_cfg)
+            if errors:
+                cand_res.skipped_reason = "; ".join(errors)
                 pipeline_result.candidate_results.append(cand_res)
+                remaining_session_roles = max(
+                    remaining_session_roles - len(role_cfg.get("search_roles", [])), 0
+                )
                 continue
 
-            outreach_res = send_approved_outreach(
-                candidate_key=key,
-                candidate_profile=profile,
-                target_roles=search_roles,
-                settings=settings,
-                operator_approved=True,
-                limit=remaining,
-                customize_with_ai=customize_with_ai,
-            )
-            cand_res.eligible_pending = outreach_res.eligible_count
-            cand_res.emails_sent = outreach_res.sent_count
-            cand_res.emails_failed = outreach_res.failed_count
-            cand_res.errors.extend(outreach_res.errors)
+            if normalized_mode == "LIVE" and resolve_resume_path(profile) is None:
+                cand_res.skipped_reason = "Resume file not found on disk."
+                pipeline_result.candidate_results.append(cand_res)
+                remaining_session_roles = max(
+                    remaining_session_roles - len(role_cfg.get("search_roles", [])), 0
+                )
+                continue
 
-        pipeline_result.candidate_results.append(cand_res)
+            search_roles = role_cfg.get("search_roles", [])
+            exclusions = role_cfg.get("exclusion_keywords", DEFAULT_EXCLUSION_KEYWORDS)
+
+            if run_scraper and provider is not None and search_roles:
+                try:
+                    scrape_summaries = scrape_candidate_opportunities(
+                        provider=provider,
+                        search_roles=search_roles,
+                        exclusion_keywords=exclusions,
+                        recruiters_path=settings.recruiters_csv,
+                        remaining_session_roles=remaining_session_roles,
+                    )
+                    cand_res.scraped_inserted = sum(s.inserted_count for s in scrape_summaries)
+                except Exception as exc:
+                    logger.error("Scraper step failed for %s: %s", cand_name, exc)
+                    cand_res.errors.append(f"Scrape failed: {exc}")
+            remaining_session_roles = max(remaining_session_roles - len(search_roles), 0)
+
+            if normalized_mode == "TEST":
+                outreach_res = preview_outreach(
+                    candidate_key=key,
+                    candidate_profile=profile,
+                    target_roles=search_roles,
+                    settings=settings,
+                    limit=limit,
+                )
+                cand_res.eligible_pending = outreach_res.eligible_count
+                cand_res.emails_previewed = len(outreach_res.previews)
+            else:
+                sent_today = count_emails_sent_today(settings.email_history_csv)
+                remaining = max(limit - sent_today, 0)
+                if remaining == 0:
+                    cand_res.skipped_reason = f"Global daily limit ({limit}) reached."
+                    pipeline_result.candidate_results.append(cand_res)
+                    continue
+
+                outreach_res = send_approved_outreach(
+                    candidate_key=key,
+                    candidate_profile=profile,
+                    target_roles=search_roles,
+                    settings=settings,
+                    operator_approved=True,
+                    limit=remaining,
+                    customize_with_ai=customize_with_ai,
+                )
+                cand_res.eligible_pending = outreach_res.eligible_count
+                cand_res.emails_sent = outreach_res.sent_count
+                cand_res.emails_failed = outreach_res.failed_count
+                cand_res.errors.extend(outreach_res.errors)
+
+            pipeline_result.candidate_results.append(cand_res)
 
     return pipeline_result
