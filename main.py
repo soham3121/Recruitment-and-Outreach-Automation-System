@@ -313,9 +313,19 @@ def handle_search_linkedin(settings: AppSettings) -> None:
             return
 
     headless = not Confirm.ask("Show browser window while searching?", default=False)
+    max_posts = IntPrompt.ask(
+        "Max posts to visit this session (recommended 15-25)",
+        default=settings.linkedin_max_posts_per_run,
+    )
+    if max_posts > 25:
+        console.print(
+            "[yellow]Note: Visiting more than 25 posts per session increases LinkedIn rate-limit risk.[/yellow]"
+        )
+
     provider = PlaywrightLinkedInProvider(
         session_path=settings.session_file,
         headless=headless,
+        max_posts_per_session=max(max_posts, 1),
         min_delay_seconds=settings.linkedin_min_delay_seconds,
         max_delay_seconds=settings.linkedin_max_delay_seconds,
         role_cooldown_seconds=settings.linkedin_role_cooldown_seconds,
@@ -331,6 +341,11 @@ def handle_search_linkedin(settings: AppSettings) -> None:
     summary_table.add_column("Dup Skipped", justify="right")
     summary_table.add_column("Filtered", justify="right", style="yellow")
 
+    remaining_roles = sum(
+        len([r for r in CANDIDATE_ROLES.get(k, {}).get("search_roles", []) if r.strip()])
+        for k in keys
+    )
+
     with provider:
         for key in keys:
             role_cfg = CANDIDATE_ROLES.get(key, {})
@@ -340,16 +355,26 @@ def handle_search_linkedin(settings: AppSettings) -> None:
                 console.print(f"[yellow]Skipping '{key}': no search_roles configured.[/yellow]")
                 continue
 
+            if provider.remaining_post_budget() <= 0:
+                console.print(
+                    f"[yellow]Reached session post cap ({provider.max_posts_per_session}); "
+                    f"skipping remaining candidates.[/yellow]"
+                )
+                break
+
             try:
                 results = scrape_candidate_opportunities(
                     provider=provider,
                     search_roles=search_roles,
                     exclusion_keywords=exclusions,
                     recruiters_path=settings.recruiters_csv,
+                    remaining_session_roles=remaining_roles,
                 )
             except ScraperAccessError as exc:
                 console.print(f"[red]Access/session error:[/red] {exc}")
                 return
+            finally:
+                remaining_roles = max(remaining_roles - len(search_roles), 0)
 
             for res in results:
                 filtered_total = (

@@ -88,10 +88,16 @@ def run_full_pipeline(
         provider = PlaywrightLinkedInProvider(
             session_path=settings.session_file,
             headless=True,
+            max_posts_per_session=settings.linkedin_max_posts_per_run,
             min_delay_seconds=settings.linkedin_min_delay_seconds,
             max_delay_seconds=settings.linkedin_max_delay_seconds,
             role_cooldown_seconds=settings.linkedin_role_cooldown_seconds,
         )
+
+    remaining_session_roles = sum(
+        len([r for r in CANDIDATE_ROLES.get(k, {}).get("search_roles", []) if str(r).strip()])
+        for k in CLIENTS
+    )
 
     with ExitStack() as stack:
         if provider is not None:
@@ -106,11 +112,17 @@ def run_full_pipeline(
             if errors:
                 cand_res.skipped_reason = "; ".join(errors)
                 pipeline_result.candidate_results.append(cand_res)
+                remaining_session_roles = max(
+                    remaining_session_roles - len(role_cfg.get("search_roles", [])), 0
+                )
                 continue
 
             if normalized_mode == "LIVE" and resolve_resume_path(profile) is None:
                 cand_res.skipped_reason = "Resume file not found on disk."
                 pipeline_result.candidate_results.append(cand_res)
+                remaining_session_roles = max(
+                    remaining_session_roles - len(role_cfg.get("search_roles", [])), 0
+                )
                 continue
 
             search_roles = role_cfg.get("search_roles", [])
@@ -123,11 +135,13 @@ def run_full_pipeline(
                         search_roles=search_roles,
                         exclusion_keywords=exclusions,
                         recruiters_path=settings.recruiters_csv,
+                        remaining_session_roles=remaining_session_roles,
                     )
                     cand_res.scraped_inserted = sum(s.inserted_count for s in scrape_summaries)
                 except Exception as exc:
                     logger.error("Scraper step failed for %s: %s", cand_name, exc)
                     cand_res.errors.append(f"Scrape failed: {exc}")
+            remaining_session_roles = max(remaining_session_roles - len(search_roles), 0)
 
             if normalized_mode == "TEST":
                 outreach_res = preview_outreach(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import random
 import re
 from abc import ABC, abstractmethod
@@ -39,6 +40,7 @@ logger = get_logger("linkedin_scraper")
 
 US_GEO_URN = "103644278"
 DEFAULT_POST_MAX_AGE_HOURS = 48
+DEFAULT_MAX_POSTS_PER_SESSION = 20
 DEFAULT_MIN_ACTION_DELAY_S = 1.2
 DEFAULT_MAX_ACTION_DELAY_S = 3.2
 DEFAULT_ROLE_COOLDOWN_S = 6.0
@@ -728,8 +730,10 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         self,
         session_path: Path,
         headless: bool = True,
+        scroll_iterations: int = 10,
         page_timeout_ms: int = 25000,
         max_post_age_hours: int = DEFAULT_POST_MAX_AGE_HOURS,
+        max_posts_per_session: int = DEFAULT_MAX_POSTS_PER_SESSION,
         min_delay_seconds: float = DEFAULT_MIN_ACTION_DELAY_S,
         max_delay_seconds: float = DEFAULT_MAX_ACTION_DELAY_S,
         role_cooldown_seconds: float = DEFAULT_ROLE_COOLDOWN_S,
@@ -737,8 +741,10 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
     ) -> None:
         self.session_path = session_path
         self.headless = headless
+        self.scroll_iterations = max(scroll_iterations, 1)
         self.page_timeout_ms = page_timeout_ms
         self.max_post_age_hours = max(max_post_age_hours, 1)
+        self.max_posts_per_session = max(max_posts_per_session, 1)
         self.min_delay_seconds = max(min_delay_seconds, 0.0)
         self.max_delay_seconds = max(max_delay_seconds, self.min_delay_seconds)
         self.role_cooldown_seconds = max(role_cooldown_seconds, 0.0)
@@ -751,8 +757,30 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         self._page: Page | None = None
         self._network_payloads: list[str] = []
         self._context_depth: int = 0
+        self._posts_visited: int = 0
         self._searches_executed: int = 0
+        self._role_post_cap: int | None = None
         self._warmed_up: bool = False
+
+    def remaining_post_budget(self) -> int:
+        """Return remaining posts allowed to be visited in this session."""
+        return max(self.max_posts_per_session - self._posts_visited, 0)
+
+    def prepare_role_budget(self, remaining_roles: int) -> int:
+        """Allocate a balanced per-role post cap from the remaining session budget."""
+        remaining = self.remaining_post_budget()
+        if remaining <= 0:
+            self._role_post_cap = 0
+            return 0
+        cap = max(1, math.ceil(remaining / max(remaining_roles, 1)))
+        self._role_post_cap = cap
+        return cap
+
+    def reset_session_budget(self) -> None:
+        """Reset visited-post counters for a fresh session."""
+        self._posts_visited = 0
+        self._searches_executed = 0
+        self._role_post_cap = None
 
     def __enter__(self) -> "PlaywrightLinkedInProvider":
         self._context_depth += 1
@@ -1249,12 +1277,15 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         except PlaywrightError:
             return 0
 
-    def _human_scroll_results(self, page: Page) -> None:
-        """Scroll gradually until the results page stops growing."""
+    def _human_scroll_results(self, page: Page, target_card_count: int) -> None:
+        """Scroll gradually like a human reader until enough cards load or iterations finish."""
         last_height = 0
         stagnant_steps = 0
 
-        while True:
+        for _ in range(self.scroll_iterations):
+            if target_card_count > 0 and self._count_visible_cards(page) >= target_card_count:
+                break
+
             burst_steps = random.randint(2, 3)
             for _ in range(burst_steps):
                 page.mouse.wheel(0, random.randint(360, 680))
@@ -1279,8 +1310,12 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 stagnant_steps = 0
             last_height = cur_height
 
-    def _collect_pinned_post_cards(self, page: Page) -> list[Any]:
-        """Pin all innermost post cards with data-c2c-card-idx and return their locators."""
+    def _collect_pinned_post_cards(
+        self,
+        page: Page,
+        limit: int | None = None,
+    ) -> list[Any]:
+        """Pin innermost post cards with data-c2c-card-idx and return locators up to limit."""
         combined = ", ".join(POST_CARD_SELECTORS)
         try:
             page.wait_for_selector(combined, timeout=min(self.page_timeout_ms, 10000))
@@ -1338,7 +1373,8 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
             }}"""
         )
 
-        return [page.locator(f'[data-c2c-card-idx="{idx}"]').first for idx in (pinned_indices or [])]
+        capped_indices = (pinned_indices or [])[:limit] if limit is not None else (pinned_indices or [])
+        return [page.locator(f'[data-c2c-card-idx="{idx}"]').first for idx in capped_indices]
 
     def _save_debug_snapshot(self, page: Page) -> None:
         """Persist the latest search HTML under scratch/ when 0 cards are detected."""
@@ -1365,12 +1401,31 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 f"LinkedIn session not found at {self.session_path.name}. Run Option 2 first."
             )
 
+        remaining_budget = self.remaining_post_budget()
+        if remaining_budget <= 0:
+            msg = (
+                f"Reached session cap of {self.max_posts_per_session} posts visited; "
+                f"skipping '{role}' to preserve human-like pacing."
+            )
+            logger.info(msg)
+            summary.warnings.append(msg)
+            self._role_post_cap = None
+            return summary
+
+        effective_limit = (
+            min(remaining_budget, self._role_post_cap)
+            if self._role_post_cap is not None
+            else remaining_budget
+        )
+
         query = build_search_query(role, exclusion_keywords)
         search_url = build_search_url(query, include_geo_urn=False)
         logger.info(
-            "Searching LinkedIn for role '%s' (US %dh filter, no post-count cap).",
+            "Searching LinkedIn for role '%s' (US %dh filter, visit budget %d/%d).",
             role,
             self.max_post_age_hours,
+            effective_limit,
+            self.max_posts_per_session,
         )
 
         records_to_save: list[dict[str, str]] = []
@@ -1400,9 +1455,9 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                     "LinkedIn session expired (redirected to login). Re-authenticate via Option 2."
                 )
 
-            self._human_scroll_results(page)
+            self._human_scroll_results(page, target_card_count=effective_limit)
 
-            card_locators = self._collect_pinned_post_cards(page)
+            card_locators = self._collect_pinned_post_cards(page, limit=effective_limit)
             if not card_locators:
                 self._save_debug_snapshot(page)
                 summary.warnings.append(
@@ -1415,6 +1470,13 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
             consecutive_old_cards = 0
 
             for card_locator in card_locators:
+                if self.remaining_post_budget() <= 0:
+                    summary.warnings.append(
+                        f"Stopped at session post visit limit ({self.max_posts_per_session}) "
+                        "to keep browsing within human guidelines."
+                    )
+                    break
+
                 try:
                     card_locator.evaluate(
                         "el => el.scrollIntoView({behavior: 'smooth', block: 'center', inline: 'nearest'})"
@@ -1430,6 +1492,7 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 except PlaywrightError:
                     continue
 
+                self._posts_visited += 1
                 summary.cards_scanned += 1
 
                 if not is_within_post_age(
@@ -1508,6 +1571,7 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
             summary.blocked_reason = f"Playwright extraction error: {exc}"
             return summary
         finally:
+            self._role_post_cap = None
             if self._context_depth == 0:
                 self.close()
 
@@ -1524,6 +1588,7 @@ def scrape_candidate_opportunities(
     search_roles: Iterable[str],
     exclusion_keywords: Iterable[str] | None = None,
     recruiters_path: Path | None = None,
+    remaining_session_roles: int | None = None,
 ) -> list[ScrapeSummary]:
     """Run opportunity search across all target roles for a candidate in one shared session."""
     roles = [r.strip() for r in search_roles if r.strip()]
@@ -1531,8 +1596,16 @@ def scrape_candidate_opportunities(
     if not roles:
         return results
 
+    total_remaining = max(remaining_session_roles, len(roles)) if remaining_session_roles else len(roles)
+
     with provider:
-        for role in roles:
+        for idx, role in enumerate(roles):
+            if hasattr(provider, "remaining_post_budget") and provider.remaining_post_budget() <= 0:
+                logger.info("Session post visit budget exhausted; stopping remaining role searches.")
+                break
+            if hasattr(provider, "prepare_role_budget"):
+                provider.prepare_role_budget(max(total_remaining - idx, 1))
+
             summary = provider.search_role(
                 role=role,
                 target_roles=roles,
