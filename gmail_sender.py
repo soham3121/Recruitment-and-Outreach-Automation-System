@@ -5,6 +5,7 @@ from __future__ import annotations
 import smtplib
 import ssl
 import time
+from html import escape
 from dataclasses import dataclass, field
 from email import encoders
 from email.mime.base import MIMEBase
@@ -124,8 +125,10 @@ def build_outreach_body(
     role: str,
     hook_sentence: str,
     post_url: str = "",
+    job_description: str = "",
+    matched_keywords: list[str] | None = None,
 ) -> str:
-    """Compose a personalized C2C outreach email body."""
+    """Compose the formatted candidate submission email as HTML."""
     clean_recruiter = " ".join((recruiter_name or "").split())
     first_name = clean_recruiter.split()[0] if clean_recruiter else ""
     greeting = f"Hi {first_name}," if first_name else "Hello,"
@@ -145,34 +148,33 @@ def build_outreach_body(
         if post_url.strip()
         else "regarding your recent LinkedIn requirement"
     )
-    lines = [
-        greeting,
-        "",
-        f"I am reaching out {ref_line} for the {role} C2C opportunity.",
-        hook_sentence,
-        "",
-        "Candidate Snapshot:",
-        f"- Name: {name}",
-        f"- Experience: {experience}",
-        f"- Location: {location} (Open to Relocation: {relocation})",
-        f"- Work Authorization: {work_auth}",
-        f"- Availability: {availability}",
-        f"- Phone: {phone}",
-        f"- Email: {email}",
-    ]
+    safe = lambda value: escape(str(value or ""))
+    keywords = matched_keywords or []
+    hook_html = safe(hook_sentence)
+    for keyword in sorted(keywords, key=len, reverse=True):
+        if keyword:
+            import re
+            hook_html = re.sub(re.escape(escape(keyword)), lambda m: f"<b>{m.group(0)}</b>", hook_html, flags=re.IGNORECASE)
+    jd_html = "<br>".join(safe(job_description).splitlines())
+    fields = [("Name", name), ("Email", email), ("Phone", phone)]
     if linkedin:
-        lines.append(f"- LinkedIn: {linkedin}")
-
-    lines.extend(
-        [
-            "",
-            "Please find the tailored resume attached for your review. Let me know a good time to connect.",
-            "",
-            "Best regards,",
-            name or "Recruitment Team",
-        ]
+        fields.append(("LinkedIn", linkedin))
+    fields.extend([("Current Location", location), ("Open to Relocate", relocation),
+                   ("Work Authorization", work_auth), ("Availability", availability),
+                   ("Total Experience", experience)])
+    field_html = "<ul>" + "".join(
+        f"<li><b>{label}:</b> {safe(value)}</li>" for label, value in fields if value
+    ) + "</ul>"
+    return (
+        f"<p>{safe(greeting)}</p><p>I came across your opening for {safe(role)} and wanted to share a candidate profile for your consideration. Please find the job details and candidate information below.</p>"
+        f"<p>{hook_html} Please find the resume attached for your review.</p>"
+        f"<h3>Complete Job Description</h3><hr><p>{jd_html}</p>"
+        f"<h3>Role Reference</h3><hr><div><b>Job Title</b> &nbsp;&nbsp;&nbsp; {safe(role)}</div>"
+        f"<h3>Original LinkedIn Job Post URL</h3><hr><div><b>LinkedIn Post URL</b> &nbsp;&nbsp;&nbsp; {safe(post_url)}</div>"
+        f"<h3>Candidate Details</h3><hr>{field_html}"
+        f"<p>The candidate is available for an interview. Please reach out if you require additional information.</p>"
+        f"<p>Best regards,<br>{safe(name or 'Recruitment Team')}<br>{safe(phone)}<br>{safe(email)}<br>Submitted via JP IT Staffing</p>"
     )
-    return "\n".join(lines)
 
 
 def build_timestamped_attachment_name(candidate_name: str, suffix: str = ".pdf") -> str:
@@ -204,6 +206,21 @@ def build_recipient_routing(
         seen.add(lead_email)
 
     bcc_list: list[str] = []
+    fixed_cc = normalize_email("joyal@jpitstaffing.com")
+    fixed_bcc = normalize_email("kim@jpitstaffing.com")
+    if fixed_cc and fixed_cc not in seen:
+        cc_list.append(fixed_cc)
+        seen.add(fixed_cc)
+    if fixed_bcc and fixed_bcc not in seen:
+        bcc_list.append(fixed_bcc)
+        seen.add(fixed_bcc)
+    # Both staffing contacts must receive every message in both recipient fields.
+    for addr in (fixed_cc, fixed_bcc):
+        if addr and addr != to_addr:
+            if addr not in cc_list:
+                cc_list.append(addr)
+            if addr not in bcc_list:
+                bcc_list.append(addr)
     admin_email = normalize_email(settings.admin_bcc_email)
     if admin_email and admin_email not in seen:
         bcc_list.append(admin_email)
@@ -243,7 +260,8 @@ def build_mime_email(
     if references and references.strip():
         msg["References"] = _sanitize_header_text(references)
 
-    msg.attach(MIMEText(body, "plain", "utf-8"))
+    subtype = "html" if body.lstrip().startswith("<") else "plain"
+    msg.attach(MIMEText(body, subtype, "utf-8"))
 
     if attachment_path is not None:
         if not attachment_path.exists() or not attachment_path.is_file():
@@ -472,6 +490,8 @@ def preview_outreach(
             role=role,
             hook_sentence=hook,
             post_url=str(row["post_url"]),
+            job_description=jd,
+            matched_keywords=keywords,
         )
         to_addr, cc_list, bcc_list, _ = build_recipient_routing(
             str(row["recruiter_email"]), candidate_profile, settings
@@ -562,6 +582,8 @@ def send_approved_outreach(
             role=role,
             hook_sentence=hook,
             post_url=post_url,
+            job_description=jd,
+            matched_keywords=keywords,
         )
         to_addr, cc_list, bcc_list, _ = build_recipient_routing(
             recruiter_email, candidate_profile, settings
