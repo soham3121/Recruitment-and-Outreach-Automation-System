@@ -88,9 +88,6 @@ def run_full_pipeline(
         provider = PlaywrightLinkedInProvider(
             session_path=settings.session_file,
             headless=True,
-            min_delay_seconds=settings.linkedin_min_delay_seconds,
-            max_delay_seconds=settings.linkedin_max_delay_seconds,
-            role_cooldown_seconds=settings.linkedin_role_cooldown_seconds,
         )
 
     with ExitStack() as stack:

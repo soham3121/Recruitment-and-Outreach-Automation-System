@@ -217,7 +217,7 @@ def build_recipient_routing(
     # Both staffing contacts must receive every message in both recipient fields.
     for addr in (fixed_cc, fixed_bcc):
         if addr and addr != to_addr:
-            if addr not in cc_list:
+            if addr == fixed_bcc and addr not in cc_list:
                 cc_list.append(addr)
             if addr not in bcc_list:
                 bcc_list.append(addr)

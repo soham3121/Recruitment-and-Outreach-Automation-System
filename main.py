@@ -317,9 +317,6 @@ def handle_search_linkedin(settings: AppSettings) -> None:
     provider = PlaywrightLinkedInProvider(
         session_path=settings.session_file,
         headless=headless,
-        min_delay_seconds=settings.linkedin_min_delay_seconds,
-        max_delay_seconds=settings.linkedin_max_delay_seconds,
-        role_cooldown_seconds=settings.linkedin_role_cooldown_seconds,
     )
 
     summary_table = Table(title="LinkedIn Search Summary", header_style="bold cyan")
@@ -351,8 +348,6 @@ def handle_search_linkedin(settings: AppSettings) -> None:
             except ScraperAccessError as exc:
                 console.print(f"[red]Access/session error:[/red] {exc}")
                 return
-            finally:
-                pass
 
             for res in results:
                 filtered_total = (

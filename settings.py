@@ -70,10 +70,6 @@ class AppSettings:
     scratch_dir: Path
     analytics_report_html: Path
 
-    linkedin_min_delay_seconds: float = 1.2
-    linkedin_max_delay_seconds: float = 3.2
-    linkedin_role_cooldown_seconds: float = 6.0
-
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "AppSettings":
         """Load configuration from .env (if present) and process environment."""
@@ -129,18 +125,6 @@ class AppSettings:
             clients_dir=BASE_DIR / "clients",
             scratch_dir=BASE_DIR / "scratch",
             analytics_report_html=BASE_DIR / "analytics_report.html",
-            linkedin_min_delay_seconds=(
-                min_delay := _parse_float(
-                    os.getenv("LINKEDIN_MIN_DELAY_SECONDS"), default=1.2, minimum=0.0
-                )
-            ),
-            linkedin_max_delay_seconds=max(
-                _parse_float(os.getenv("LINKEDIN_MAX_DELAY_SECONDS"), default=3.2, minimum=0.0),
-                min_delay,
-            ),
-            linkedin_role_cooldown_seconds=_parse_float(
-                os.getenv("LINKEDIN_ROLE_COOLDOWN_SECONDS"), default=6.0, minimum=0.0
-            ),
         )
 
     def validate_gmail(self) -> list[str]:
