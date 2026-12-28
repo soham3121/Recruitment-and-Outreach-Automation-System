@@ -17,6 +17,7 @@ logger = get_logger("db_manager")
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_RECRUITERS_CSV = BASE_DIR / "recruiters.csv"
 DEFAULT_HISTORY_CSV = BASE_DIR / "email_sent_history.csv"
+DEFAULT_REPLIES_CSV = BASE_DIR / "replies_history.csv"
 
 RECRUITERS_COLUMNS: list[str] = [
     "recruiter_name",
@@ -41,6 +42,32 @@ EMAIL_HISTORY_COLUMNS: list[str] = [
     "followup_count",
     "last_followup_at",
     "replied",
+    "original_body",
+]
+
+REPLIES_COLUMNS: list[str] = [
+    "reply_message_id",
+    "original_message_id",
+    "in_reply_to",
+    "references",
+    "recruiter_name",
+    "recruiter_email",
+    "candidate",
+    "role",
+    "original_subject",
+    "reply_subject",
+    "reply_timestamp",
+    "raw_reply_text",
+    "cleaned_reply_text",
+    "is_auto_responder",
+    "auto_responder_reason",
+    "auto_reply_status",
+    "ai_reply_text",
+    "ai_provider",
+    "ai_model",
+    "sent_message_id",
+    "sent_timestamp",
+    "error_message",
 ]
 
 RECRUITER_DEFAULTS: dict[str, str] = {col: "" for col in RECRUITERS_COLUMNS}
@@ -50,8 +77,13 @@ HISTORY_DEFAULTS: dict[str, str] = {col: "" for col in EMAIL_HISTORY_COLUMNS}
 HISTORY_DEFAULTS["followup_count"] = "0"
 HISTORY_DEFAULTS["replied"] = "0"
 
+REPLIES_DEFAULTS: dict[str, str] = {col: "" for col in REPLIES_COLUMNS}
+REPLIES_DEFAULTS["is_auto_responder"] = "0"
+REPLIES_DEFAULTS["auto_reply_status"] = "PENDING"
+
 VALID_RECRUITER_STATUSES = {"pending", "sent", "failed", "mismatched_role"}
 VALID_HISTORY_STATUSES = {"sent", "failed"}
+VALID_AUTO_REPLY_STATUSES = {"PENDING", "SENT", "SKIPPED_AUTO_REPLY", "FAILED"}
 
 _CSV_LOCK = threading.Lock()
 
@@ -135,13 +167,16 @@ def _read_and_migrate_csv(
 def init_databases(
     recruiters_path: Path | None = None,
     history_path: Path | None = None,
+    replies_path: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Ensure both CSV databases exist with valid, up-to-date headers."""
+    """Ensure CSV databases exist with valid, up-to-date headers."""
     rec_path = recruiters_path or DEFAULT_RECRUITERS_CSV
     hist_path = history_path or DEFAULT_HISTORY_CSV
+    rep_path = replies_path or hist_path.with_name("replies_history.csv")
     with _CSV_LOCK:
         _read_and_migrate_csv(rec_path, RECRUITERS_COLUMNS, RECRUITER_DEFAULTS)
         _read_and_migrate_csv(hist_path, EMAIL_HISTORY_COLUMNS, HISTORY_DEFAULTS)
+        _read_and_migrate_csv(rep_path, REPLIES_COLUMNS, REPLIES_DEFAULTS)
     return rec_path, hist_path
 
 
@@ -157,6 +192,13 @@ def load_email_history(history_path: Path | None = None) -> pd.DataFrame:
     path = history_path or DEFAULT_HISTORY_CSV
     with _CSV_LOCK:
         return _read_and_migrate_csv(path, EMAIL_HISTORY_COLUMNS, HISTORY_DEFAULTS)
+
+
+def load_replies_history(replies_path: Path | None = None) -> pd.DataFrame:
+    """Load and validate replies_history.csv."""
+    path = replies_path or DEFAULT_REPLIES_CSV
+    with _CSV_LOCK:
+        return _read_and_migrate_csv(path, REPLIES_COLUMNS, REPLIES_DEFAULTS)
 
 
 def add_recruiter_records(
@@ -328,6 +370,7 @@ def record_email_outreach(
     message_id: str = "",
     timestamp: str | None = None,
     history_path: Path | None = None,
+    original_body: str = "",
 ) -> None:
     """Append an outreach dispatch event to email_sent_history.csv."""
     if email_sent_status not in VALID_HISTORY_STATUSES:
@@ -351,6 +394,7 @@ def record_email_outreach(
                     "followup_count": "0",
                     "last_followup_at": "",
                     "replied": "0",
+                    "original_body": (original_body or "").strip(),
                 }
             ],
             columns=EMAIL_HISTORY_COLUMNS,
@@ -434,10 +478,12 @@ def increment_followup_record(
 def mark_replies_detected(
     sender_emails: Iterable[str],
     history_path: Path | None = None,
+    original_message_ids: Iterable[str] | None = None,
 ) -> int:
-    """Set replied=1 for matching recruiter emails in email_sent_history.csv."""
+    """Set replied=1 for matching outreach rows in email_sent_history.csv."""
     normalized_senders = {normalize_email(e) for e in sender_emails if normalize_email(e)}
-    if not normalized_senders:
+    normalized_msg_ids = {m.strip() for m in (original_message_ids or ()) if m and m.strip()}
+    if not normalized_senders and not normalized_msg_ids:
         return 0
 
     path = history_path or DEFAULT_HISTORY_CSV
@@ -446,16 +492,137 @@ def mark_replies_detected(
         if df.empty:
             return 0
 
-        mask = (
-            df["recruiter_email"].str.strip().str.lower().isin(normalized_senders)
-            & (df["email_sent_status"].str.strip().str.lower() == "sent")
-            & (df["replied"].str.strip() != "1")
-        )
+        sent_mask = df["email_sent_status"].str.strip().str.lower() == "sent"
+        unreplied_mask = df["replied"].str.strip() != "1"
+
+        if normalized_msg_ids:
+            match_mask = df["message_id"].str.strip().isin(normalized_msg_ids)
+            if normalized_senders:
+                match_mask = match_mask | df["recruiter_email"].str.strip().str.lower().isin(
+                    normalized_senders
+                )
+        else:
+            match_mask = df["recruiter_email"].str.strip().str.lower().isin(normalized_senders)
+
+        mask = sent_mask & unreplied_mask & match_mask
         updated = int(mask.sum())
         if updated > 0:
             df.loc[mask, "replied"] = "1"
             _atomic_write_dataframe(df, path, EMAIL_HISTORY_COLUMNS)
         return updated
+
+
+def upsert_detected_reply(
+    record: dict[str, Any],
+    replies_path: Path | None = None,
+) -> tuple[bool, dict[str, str]]:
+    """Insert a detected recruiter reply if its reply_message_id is not already recorded.
+
+    Returns (is_new, row_dict).
+    """
+    path = replies_path or DEFAULT_REPLIES_CSV
+    reply_msg_id = str(record.get("reply_message_id", "")).strip()
+    if not reply_msg_id:
+        raise ValueError("reply_message_id is required to persist a detected reply.")
+
+    is_auto = "1" if str(record.get("is_auto_responder", "0")).strip() == "1" else "0"
+    default_status = "SKIPPED_AUTO_REPLY" if is_auto == "1" else "PENDING"
+    status = str(record.get("auto_reply_status", default_status)).strip() or default_status
+    if status not in VALID_AUTO_REPLY_STATUSES:
+        status = default_status
+
+    with _CSV_LOCK:
+        df = _read_and_migrate_csv(path, REPLIES_COLUMNS, REPLIES_DEFAULTS)
+        if not df.empty:
+            existing_mask = df["reply_message_id"].str.strip() == reply_msg_id
+            if existing_mask.any():
+                existing_row = {
+                    col: str(df.loc[existing_mask].iloc[0][col]) for col in REPLIES_COLUMNS
+                }
+                return False, existing_row
+
+        row_data = {
+            "reply_message_id": reply_msg_id,
+            "original_message_id": str(record.get("original_message_id", "")).strip(),
+            "in_reply_to": str(record.get("in_reply_to", "")).strip(),
+            "references": str(record.get("references", "")).strip(),
+            "recruiter_name": str(record.get("recruiter_name", "")).strip(),
+            "recruiter_email": normalize_email(str(record.get("recruiter_email", ""))),
+            "candidate": str(record.get("candidate", "")).strip(),
+            "role": str(record.get("role", "")).strip(),
+            "original_subject": str(record.get("original_subject", "")).strip(),
+            "reply_subject": str(record.get("reply_subject", "")).strip(),
+            "reply_timestamp": str(record.get("reply_timestamp", "")).strip() or current_timestamp(),
+            "raw_reply_text": str(record.get("raw_reply_text", "")).strip(),
+            "cleaned_reply_text": str(record.get("cleaned_reply_text", "")).strip(),
+            "is_auto_responder": is_auto,
+            "auto_responder_reason": str(record.get("auto_responder_reason", "")).strip(),
+            "auto_reply_status": status,
+            "ai_reply_text": str(record.get("ai_reply_text", "")).strip(),
+            "ai_provider": str(record.get("ai_provider", "")).strip(),
+            "ai_model": str(record.get("ai_model", "")).strip(),
+            "sent_message_id": str(record.get("sent_message_id", "")).strip(),
+            "sent_timestamp": str(record.get("sent_timestamp", "")).strip(),
+            "error_message": str(record.get("error_message", "")).strip(),
+        }
+        new_df = pd.DataFrame([row_data], columns=REPLIES_COLUMNS, dtype=str)
+        combined = pd.concat([df, new_df], ignore_index=True)
+        _atomic_write_dataframe(combined, path, REPLIES_COLUMNS)
+        return True, row_data
+
+
+def update_reply_dispatch_status(
+    reply_message_id: str,
+    auto_reply_status: str,
+    ai_reply_text: str = "",
+    ai_provider: str = "",
+    ai_model: str = "",
+    sent_message_id: str = "",
+    sent_timestamp: str | None = None,
+    error_message: str = "",
+    replies_path: Path | None = None,
+) -> int:
+    """Update auto-reply dispatch state for a specific reply_message_id."""
+    if auto_reply_status not in VALID_AUTO_REPLY_STATUSES:
+        raise ValueError(f"Invalid auto_reply_status: {auto_reply_status}")
+
+    path = replies_path or DEFAULT_REPLIES_CSV
+    target_id = reply_message_id.strip()
+    with _CSV_LOCK:
+        df = _read_and_migrate_csv(path, REPLIES_COLUMNS, REPLIES_DEFAULTS)
+        if df.empty:
+            return 0
+
+        mask = df["reply_message_id"].str.strip() == target_id
+        updated = int(mask.sum())
+        if updated > 0:
+            df.loc[mask, "auto_reply_status"] = auto_reply_status
+            if ai_reply_text:
+                df.loc[mask, "ai_reply_text"] = ai_reply_text.strip()
+            if ai_provider:
+                df.loc[mask, "ai_provider"] = ai_provider.strip()
+            if ai_model:
+                df.loc[mask, "ai_model"] = ai_model.strip()
+            if sent_message_id:
+                df.loc[mask, "sent_message_id"] = sent_message_id.strip()
+            if auto_reply_status == "SENT":
+                df.loc[mask, "sent_timestamp"] = (sent_timestamp or current_timestamp()).strip()
+                df.loc[mask, "error_message"] = ""
+            elif error_message:
+                df.loc[mask, "error_message"] = error_message.strip()
+            _atomic_write_dataframe(df, path, REPLIES_COLUMNS)
+        return updated
+
+
+def get_unanswered_human_replies(replies_path: Path | None = None) -> pd.DataFrame:
+    """Return human recruiter replies that still need an AI auto-reply (PENDING or FAILED)."""
+    df = load_replies_history(replies_path)
+    if df.empty:
+        return df
+    mask = (df["is_auto_responder"].str.strip() != "1") & (
+        df["auto_reply_status"].str.strip().isin(["PENDING", "FAILED"])
+    )
+    return df.loc[mask].copy().reset_index(drop=True)
 
 
 def get_oldest_unreplied_timestamp(

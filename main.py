@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
 import sys
-from bs4 import BeautifulSoup
 from pathlib import Path
 from typing import Callable
 
@@ -25,7 +25,7 @@ from client_config import (
     upsert_candidate,
 )
 from db_manager import init_databases, load_email_history, load_recruiters
-from followup_sender import preview_followups, send_followups
+from followup_sender import process_recruiter_replies, render_reply_report
 from gmail_sender import preview_outreach, send_approved_outreach
 from imap_reply_detector import check_replies
 from linkedin_login import interactive_login, validate_session
@@ -73,7 +73,7 @@ def _print_menu() -> None:
         ("6", "Preview Outreach Emails", "gmail_sender.py (TEST Mode)"),
         ("7", "Send Approved Emails", "gmail_sender.py (LIVE Mode)"),
         ("8", "Run Full Pipeline", "pipeline.py (Batch Mode)"),
-        ("9", "Send Follow-up Emails", "followup_sender.py"),
+        ("9", "AI Auto-Respond to Replies", "followup_sender.py (Reply-Only)"),
         ("10", "Check Recruiter Replies", "imap_reply_detector.py"),
         ("11", "Generate Analytics Report", "analytics.py"),
         ("12", "Exit", "Quit application"),
@@ -618,61 +618,33 @@ def handle_check_replies(settings: AppSettings) -> None:
     )
 
 
-def handle_send_followups(settings: AppSettings) -> None:
-    """Option 9: Preview and optionally send threaded follow-ups after confirmation."""
-    days = IntPrompt.ask("Follow-up eligibility age (days)", default=settings.followup_days)
-    preview_res = preview_followups(settings, followup_days=days)
-    if preview_res.eligible_count == 0:
-        console.print(f"[yellow]No unanswered outreach emails >= {days} day(s) old.[/yellow]")
-        return
-
-    table = Table(title=f"Follow-Up Eligible ({preview_res.eligible_count})", header_style="bold cyan")
-    table.add_column("Candidate")
-    table.add_column("Recruiter Email", style="cyan")
-    table.add_column("Role")
-    table.add_column("Subject", max_width=40)
-    table.add_column("Sent At")
-    for p in preview_res.previews:
-        table.add_row(p.candidate_name, p.recruiter_email, p.role, p.subject, p.original_timestamp)
-    console.print(table)
-
-    if Confirm.ask("Show full follow-up message previews?", default=False):
-        for idx, p in enumerate(preview_res.previews, start=1):
-            console.print(
-                Panel(
-                    f"[bold]To:[/bold] {p.recruiter_email}\n"
-                    f"[bold]Subject:[/bold] {p.subject}\n"
-                    f"[bold]In-Reply-To:[/bold] {p.in_reply_to}\n"
-                    f"[bold]Attachment:[/bold] {p.attachment_filename}\n\n"
-                    f"{p.body}",
-                    title=f"Follow-up Preview #{idx}",
-                    border_style="blue",
-                )
-            )
-
+def handle_send_followups(settings: AppSettings, dry_run: bool = False) -> None:
+    """Option 9: Detect recruiter replies, print terminal report, and send dynamic AI replies."""
     gmail_errors = settings.validate_gmail()
     if gmail_errors:
         for err in gmail_errors:
-            console.print(f"[yellow]Live Send Unavailable:[/yellow] {err}")
+            console.print(f"[red]Config Error:[/red] {err}")
         return
 
-    confirmation = Prompt.ask(
-        'Type [bold red]SEND[/bold red] to dispatch threaded follow-ups (anything else cancels)'
-    ).strip()
-    if confirmation != "SEND":
-        console.print("[yellow]Follow-up dispatch cancelled.[/yellow]")
-        return
+    with console.status("[cyan]Checking IMAP replies & generating AI responses...[/cyan]"):
+        summary = process_recruiter_replies(
+            settings=settings,
+            dry_run=dry_run,
+            console=console,
+            print_report=False,
+        )
 
-    live_res = send_followups(settings, operator_approved=True, followup_days=days)
+    render_reply_report(summary, console=console)
     console.print(
-        f"[green]Follow-up Dispatch Complete:[/green] Sent={live_res.sent_count}, "
-        f"Failed={live_res.failed_count}"
+        f"[green]Reply Auto-Responder Complete ({summary.mode}):[/green] "
+        f"Sent={summary.sent_count}, AlreadyReplied={summary.already_replied_count}, "
+        f"SkippedAuto={summary.skipped_auto_reply_count}, Failed={summary.failed_count}"
     )
-    for err in live_res.errors:
-        console.print(f"[red]Follow-up Error:[/red] {err}")
+    for err in summary.errors:
+        console.print(f"[red]Reply Auto-Responder Error:[/red] {err}")
 
 
-def handle_run_full_pipeline(settings: AppSettings) -> None:
+def handle_run_full_pipeline(settings: AppSettings, dry_run: bool = False) -> None:
     """Option 8: Run Full Pipeline for all registered candidates (TEST or LIVE)."""
     mode = Prompt.ask("Select sending mode (TEST / LIVE)", default="TEST").strip().upper()
     if mode not in {"TEST", "LIVE"}:
@@ -684,6 +656,7 @@ def handle_run_full_pipeline(settings: AppSettings) -> None:
         default=settings.daily_email_limit,
     )
     run_scraper = Confirm.ask("Run LinkedIn scraper for all candidates first?", default=True)
+    run_replies = Confirm.ask("Check recruiter replies and send AI auto-replies?", default=True)
     customize_ai = False
     operator_approved = False
 
@@ -712,6 +685,8 @@ def handle_run_full_pipeline(settings: AppSettings) -> None:
         run_scraper=run_scraper,
         customize_with_ai=customize_ai,
         operator_approved=operator_approved,
+        auto_respond_replies=run_replies,
+        dry_run=dry_run,
     )
 
     if result.session_error:
@@ -737,6 +712,8 @@ def handle_run_full_pipeline(settings: AppSettings) -> None:
             notes,
         )
     console.print(table)
+    if result.reply_summary is not None:
+        render_reply_report(result.reply_summary, console=console)
 
 
 def handle_generate_analytics(settings: AppSettings) -> None:
@@ -758,12 +735,40 @@ def handle_generate_analytics(settings: AppSettings) -> None:
     )
 
 
-def main() -> int:
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="C2C Recruitment & Outreach Automation System",
+    )
+    parser.add_argument(
+        "--replies",
+        "--followup",
+        action="store_true",
+        dest="run_replies",
+        help="Run IMAP reply detection, print full terminal report, and AI auto-respond.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run IMAP detection and AI reply generation without sending emails.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
     """Application CLI loop."""
+    args = _parse_cli_args(argv)
     settings = AppSettings.from_env()
     setup_logging(level=settings.log_level)
-    init_databases(settings.recruiters_csv, settings.email_history_csv)
+    init_databases(
+        settings.recruiters_csv,
+        settings.email_history_csv,
+        settings.get_replies_history_csv(),
+    )
     load_email_history(settings.email_history_csv)
+
+    if args.run_replies:
+        handle_send_followups(settings, dry_run=args.dry_run)
+        return 0
 
     handlers: dict[int, Callable[[AppSettings], None]] = {
         1: handle_manage_candidates,
@@ -773,8 +778,8 @@ def main() -> int:
         5: handle_customize_resume,
         6: handle_preview_outreach,
         7: handle_send_outreach,
-        8: handle_run_full_pipeline,
-        9: handle_send_followups,
+        8: lambda s: handle_run_full_pipeline(s, dry_run=args.dry_run),
+        9: lambda s: handle_send_followups(s, dry_run=args.dry_run),
         10: handle_check_replies,
         11: handle_generate_analytics,
     }

@@ -15,6 +15,7 @@ from client_config import (
     validate_candidate_profile,
 )
 from db_manager import count_emails_sent_today
+from followup_sender import ReplyAutoRespondSummary, process_recruiter_replies
 from gmail_sender import preview_outreach, send_approved_outreach
 from linkedin_login import validate_session
 from linkedin_scraper import (
@@ -51,6 +52,7 @@ class FullPipelineResult:
     global_daily_limit: int
     candidate_results: list[CandidatePipelineResult] = field(default_factory=list)
     session_error: str = ""
+    reply_summary: ReplyAutoRespondSummary | None = None
 
 
 def run_full_pipeline(
@@ -62,6 +64,8 @@ def run_full_pipeline(
     operator_approved: bool = False,
     scraper_provider: JobOpportunityProvider | None = None,
     skip_session_validation: bool = False,
+    auto_respond_replies: bool = False,
+    dry_run: bool = False,
 ) -> FullPipelineResult:
     """Run the end-to-end C2C pipeline across all registered candidates."""
     normalized_mode = mode.strip().upper()
@@ -159,5 +163,15 @@ def run_full_pipeline(
                 cand_res.errors.extend(outreach_res.errors)
 
             pipeline_result.candidate_results.append(cand_res)
+
+    if auto_respond_replies:
+        try:
+            pipeline_result.reply_summary = process_recruiter_replies(
+                settings=settings,
+                dry_run=(normalized_mode == "TEST" or dry_run),
+                print_report=False,
+            )
+        except Exception as exc:
+            logger.error("Reply auto-responder step failed in pipeline: %s", exc)
 
     return pipeline_result
