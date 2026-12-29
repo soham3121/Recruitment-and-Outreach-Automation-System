@@ -69,7 +69,6 @@ class AppSettings:
     clients_dir: Path
     scratch_dir: Path
     analytics_report_html: Path
-    replies_history_csv: Path | None = None
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "AppSettings":
@@ -126,14 +125,7 @@ class AppSettings:
             clients_dir=BASE_DIR / "clients",
             scratch_dir=BASE_DIR / "scratch",
             analytics_report_html=BASE_DIR / "analytics_report.html",
-            replies_history_csv=BASE_DIR / "replies_history.csv",
         )
-
-    def get_replies_history_csv(self) -> Path:
-        """Return replies_history.csv path, defaulting beside email_history_csv."""
-        if self.replies_history_csv is not None:
-            return self.replies_history_csv
-        return self.email_history_csv.with_name("replies_history.csv")
 
     def validate_gmail(self) -> list[str]:
         """Return missing Gmail configuration error messages, if any."""

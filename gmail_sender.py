@@ -622,7 +622,6 @@ def send_approved_outreach(
                 subject=subject,
                 message_id=message_id,
                 history_path=settings.email_history_csv,
-                original_body=body,
             )
             update_recruiter_status(
                 recruiter_email=recruiter_email,
@@ -661,7 +660,6 @@ def send_approved_outreach(
                 subject=subject,
                 message_id="",
                 history_path=settings.email_history_csv,
-                original_body=body,
             )
             update_recruiter_status(
                 recruiter_email=recruiter_email,
