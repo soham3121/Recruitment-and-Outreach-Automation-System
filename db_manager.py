@@ -260,6 +260,34 @@ def update_recruiter_status(
         return updated
 
 
+def update_recruiter_job_description(
+    recruiter_email: str,
+    new_job_description: str,
+    role: str | None = None,
+    post_url: str | None = None,
+    recruiters_path: Path | None = None,
+) -> int:
+    """Update job_description in recruiters.csv for matching records. Returns updated count."""
+    path = recruiters_path or DEFAULT_RECRUITERS_CSV
+    target_email = normalize_email(recruiter_email)
+    with _CSV_LOCK:
+        df = _read_and_migrate_csv(path, RECRUITERS_COLUMNS, RECRUITER_DEFAULTS)
+        if df.empty:
+            return 0
+
+        mask = df["recruiter_email"].str.strip().str.lower() == target_email
+        if role is not None and role.strip():
+            mask = mask & (df["role"].str.strip().str.lower() == role.strip().lower())
+        if post_url is not None and post_url.strip():
+            mask = mask & (df["post_url"].str.strip() == post_url.strip())
+
+        updated = int(mask.sum())
+        if updated > 0:
+            df.loc[mask, "job_description"] = " ".join(new_job_description.split())
+            _atomic_write_dataframe(df, path, RECRUITERS_COLUMNS)
+        return updated
+
+
 def get_contacted_emails_for_candidate(
     candidate_name: str,
     history_path: Path | None = None,

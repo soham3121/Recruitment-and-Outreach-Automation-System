@@ -29,8 +29,10 @@ from client_config import (
     NON_USA_INDICATORS,
     US_LOCATION_TERMS,
     US_STATE_CODES,
+    extract_skills_from_text,
 )
 from db_manager import add_recruiter_records, current_timestamp
+from job_text import normalize_job_spacing
 from linkedin_login import is_authenticated_url, is_challenge_url
 from logger_util import get_logger
 
@@ -184,6 +186,8 @@ class ScrapeSummary:
     filtered_domain_mismatch: int = 0
     filtered_irrelevant: int = 0
     filtered_too_old: int = 0
+    filtered_experience_mismatch: int = 0
+    filtered_skill_mismatch: int = 0
     warnings: list[str] = field(default_factory=list)
     blocked_reason: str = ""
 
@@ -520,12 +524,126 @@ def detect_job_domain_mismatch(
     return False, ""
 
 
+_EXP_RANGE_RE = re.compile(
+    r"\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+_EXP_SINGLE_RE = re.compile(
+    r"\b(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+_EXP_LABEL_RE = re.compile(
+    r"\b(?:exp(?:erience)?)\s*[:\-–]\s*(\d{1,2})\s*\+",
+    re.IGNORECASE,
+)
+
+
+def parse_candidate_experience_years(experience_value: str | float | int | None) -> float | None:
+    """Parse candidate experience (e.g. '4+ Years', '8 years', '5-7 yrs') into numeric years."""
+    if experience_value is None:
+        return None
+    if isinstance(experience_value, (int, float)):
+        return float(experience_value) if experience_value >= 0 else None
+
+    text = str(experience_value).strip()
+    if not text:
+        return None
+    range_m = re.search(r"(\d{1,2}(?:\.\d+)?)\s*(?:-|–|to)\s*(\d{1,2}(?:\.\d+)?)", text, re.I)
+    if range_m:
+        return float(range_m.group(2))
+    num_m = re.search(r"(\d{1,2}(?:\.\d+)?)", text)
+    return float(num_m.group(1)) if num_m else None
+
+
+def extract_required_experience_years(post_text: str) -> int | None:
+    """Extract the highest minimum years-of-experience requirement stated in a post."""
+    if not post_text or not post_text.strip():
+        return None
+
+    mins: list[int] = []
+    for m in _EXP_RANGE_RE.finditer(post_text):
+        lo = int(m.group(1))
+        if 1 <= lo <= 25:
+            mins.append(lo)
+
+    for m in _EXP_SINGLE_RE.finditer(post_text):
+        val = int(m.group(1))
+        if not (1 <= val <= 25):
+            continue
+        prefix = post_text[max(0, m.start() - 20) : m.start()].lower()
+        if re.search(r"\b(?:next|past|last|every|within)\s+$", prefix):
+            continue
+        mins.append(val)
+
+    for m in _EXP_LABEL_RE.finditer(post_text):
+        val = int(m.group(1))
+        if 1 <= val <= 25:
+            mins.append(val)
+
+    return max(mins) if mins else None
+
+
+def matches_experience_requirement(
+    post_text: str,
+    candidate_experience: str | float | int | None,
+) -> tuple[bool, str]:
+    """Return (True, '') if candidate meets the post's minimum years requirement."""
+    cand_years = parse_candidate_experience_years(candidate_experience)
+    if cand_years is None:
+        return True, ""
+
+    req_years = extract_required_experience_years(post_text)
+    if req_years is None:
+        return True, ""
+
+    if cand_years < req_years:
+        return (
+            False,
+            f"Experience mismatch: requires {req_years}+ yrs, candidate has {cand_years:g} yrs.",
+        )
+    return True, ""
+
+
+def matches_skill_requirements(
+    post_text: str,
+    candidate_skills: Iterable[str] | None,
+    min_overlap_ratio: float = 0.50,
+) -> tuple[bool, str]:
+    """Strictly verify that skills mentioned in the post overlap with the candidate's skill set."""
+    if candidate_skills is None:
+        return True, ""
+
+    cand_norm = {s.strip().lower() for s in candidate_skills if str(s).strip()}
+    if not cand_norm:
+        return True, ""
+
+    post_skills = extract_skills_from_text(post_text)
+    if not post_skills:
+        return True, ""
+
+    post_norm = {s.lower(): s for s in post_skills}
+    matched = [orig for low, orig in post_norm.items() if low in cand_norm]
+    min_required = 2 if len(post_skills) >= 3 else 1
+    ratio = len(matched) / len(post_skills)
+
+    if len(matched) < min_required or ratio < min_overlap_ratio:
+        missing = [orig for low, orig in post_norm.items() if low not in cand_norm]
+        return (
+            False,
+            f"Skill mismatch: matched {len(matched)}/{len(post_skills)} "
+            f"(missing: {', '.join(sorted(missing)[:5])}).",
+        )
+    return True, ""
+
+
 def matches_strict_filter(
     post_text: str,
     target_roles: Iterable[str],
     exclusion_keywords: Iterable[str] | None = None,
+    candidate_experience: str | float | int | None = None,
+    candidate_skills: Iterable[str] | None = None,
 ) -> FilterDecision:
-    """Apply C2C relevance, bench exclusion, US location, and domain mismatch checks."""
+    """Apply C2C relevance, bench exclusion, US location, domain, experience, and skill checks."""
     text = (post_text or "").strip()
     if not text:
         return FilterDecision(accepted=False, status="rejected", reason="Empty post content.")
@@ -560,7 +678,89 @@ def matches_strict_filter(
             reason=mismatch_reason,
         )
 
+    exp_ok, exp_reason = matches_experience_requirement(text, candidate_experience)
+    if not exp_ok:
+        return FilterDecision(
+            accepted=False,
+            status="rejected",
+            reason=exp_reason,
+        )
+
+    skills_ok, skills_reason = matches_skill_requirements(text, candidate_skills)
+    if not skills_ok:
+        return FilterDecision(
+            accepted=False,
+            status="rejected",
+            reason=skills_reason,
+        )
+
     return FilterDecision(accepted=True, status="pending", reason="Matches all US C2C criteria.")
+
+
+def extract_job_description(card_text: str) -> str:
+    """Keep job content while removing feed controls and application details."""
+    text = (card_text or "").strip().replace("\\\n", "\n")
+    # LinkedIn may render emoji as linked images in copied post text.
+    text = re.sub(r"!?(\[[^\]\n]+\])\(https?://fonts\.gstatic\.com/[^)]+\)",
+                  lambda m: m.group(1)[1:-1], text, flags=re.I)
+    # LinkedIn also exposes emoji images through alt text in copied HTML.
+    text = re.sub(r'<img\b[^>]*\balt=["\']([^"\']+)["\'][^>]*>',
+                  lambda m: m.group(1), text, flags=re.I)
+    text = re.sub(r"\[([^\]\n]+)\]\(mailto:[^)]+\)", r"\1", text, flags=re.I)
+    text = re.sub(r"^(?:Feed post|Feedbijdrage|Publication du fil|Beitrag im Feed)\b\s*", "", text, flags=re.I)
+    # LinkedIn places the author, connection and time before the post body.
+    header = re.search(r"(?:\b(?:Follow|Volgen|Lid worden|S'abonner)\b)\s+", text[:700], re.I)
+    if header and ("•" in text[:header.start()] or re.search(r"\b\d+\s*[mhdw]\b", text[:header.start()], re.I)):
+        text = text[header.end():].lstrip()
+    elif "•" in text[:250]:
+        # Some feed cards omit the Follow control. Look for the first job heading.
+        heading_start = re.search(
+            r"(?:\n|\s)(?:[\U0001F300-\U0001FAFF]\s*)?"
+            r"(?:Immediate Hiring\b|Now Hiring\b|Hiring\s*[:|]|"
+            r"(?:Job Title|Position|Role)\s*:)", text[:700], re.I
+        )
+        if heading_start:
+            text = text[heading_start.start():].lstrip()
+    # Remove contact requests and their addresses without discarding later job content.
+    email = r"[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}"
+    prompt = (r"(?:Interested candidates?[^\n]{0,70}?|To apply[^\n]{0,50}?|"
+              r"Reach me\s*@\s*|Contact (?:me|us)\s*(?:at|@)\s*|"
+              r"(?:Please\s+)?(?:send|share)\s+(?:your|an? updated)\s+(?:resume|CV)"
+              r"\s+(?:to|at)\s*|Email (?:me|us)\s*(?:at|@)?\s*)")
+    text = re.sub(r"(?:📩\s*)?" + prompt + r"[\s:]*" + email, "", text, flags=re.I)
+    text = re.sub(r"(?:📩\s*)?(?:Reach me\s*@|Contact (?:me|us)\s*(?:at|@)|"
+                  r"Apply now\b|To apply\b)[ \t]*", "", text, flags=re.I)
+    text = re.sub(email, "", text, flags=re.I)
+    text = re.sub(r"(?<!\w)#[\w]+", "", text)
+    text = re.sub(r"(?:…|\.\.\.)\s*(?:more|meer)\b|\b(?:Vertaling weergeven|Show translation)\b",
+                  "", text, flags=re.I)
+    text = re.sub(r"\s+(?:Like|Comment|Repost|Send)(?:\s+(?:Like|Comment|Repost|Send))+\s*$",
+                  "", text, flags=re.I)
+    text = re.sub(r"\s+\d+\s+(?:reactions?|comments?|reposts?)\s*$", "", text, flags=re.I)
+    lines = []
+    for line in text.splitlines():
+        if re.fullmatch(
+            r"\s*(?:Feed post|Feedbijdrage|Show translation|Vertaling weergeven|"
+            r"Like|Comment|Repost|Send|Follow|Volgen|Lid worden|… more|… meer)\s*",
+            line, re.I,
+        ):
+            continue
+        if re.match(r"\s*(?:📩\s*)?(?:Interested candidates?\b|To apply\b|"
+                    r"Apply now\b|Email (?:me|us)\b|Send (?:your|an? updated) (?:resume|CV)\b)",
+                    line, re.I):
+            continue
+        lines.append(line.rstrip())
+    text = "\n".join(lines)
+    # Restore the title, location and engagement lines when the feed flattens them.
+    heading = re.match(
+        r"^([^\n]{3,100}?)\s+(Remote|Hybrid|Onsite|On-site)(\s*\([^\n)]{1,60}\))?"
+        r"\s+(C2C|C2H|W2|W-2|Contract|Full-time)\b[ \t]*\s*", text, re.I
+    )
+    if heading:
+        text = (f"{heading.group(1).strip()}\n{heading.group(2)}{heading.group(3) or ''}\n"
+                f"{heading.group(4)}\n\n{text[heading.end():].lstrip()}")
+    text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", text)
+    return normalize_job_spacing(text)
 
 
 def _extract_recruiter_name_from_card_html(html_fragment: str) -> str:
@@ -729,12 +929,14 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         scroll_iterations: int = 10,
         page_timeout_ms: int = 25000,
         max_post_age_hours: int = DEFAULT_POST_MAX_AGE_HOURS,
+        ai_client: Any | None = None,
     ) -> None:
         self.session_path = session_path
         self.headless = headless
         self.scroll_iterations = max(scroll_iterations, 1)
         self.page_timeout_ms = page_timeout_ms
         self.max_post_age_hours = max(max_post_age_hours, 1)
+        self.ai_client = ai_client
 
         self._playwright_cm: Any | None = None
         self._playwright: Any | None = None
@@ -743,6 +945,21 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         self._page: Page | None = None
         self._network_payloads: list[str] = []
         self._context_depth: int = 0
+        self._candidate_experience: str | float | int | None = None
+        self._candidate_skills: set[str] | None = None
+
+    def set_candidate_criteria(
+        self,
+        candidate_experience: str | float | int | None = None,
+        candidate_skills: Iterable[str] | None = None,
+    ) -> None:
+        """Configure candidate experience and skill set for strict post filtering."""
+        self._candidate_experience = candidate_experience
+        self._candidate_skills = (
+            {str(s).strip() for s in candidate_skills if str(s).strip()}
+            if candidate_skills is not None
+            else None
+        )
 
     def __enter__(self) -> "PlaywrightLinkedInProvider":
         self._context_depth += 1
@@ -1186,27 +1403,31 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         except PlaywrightError:
             pass
 
-    def _scroll_results(self, page: Page) -> None:
-        """Scroll down rapidly until LinkedIn stops loading additional result cards."""
-        last_height = 0
+    def _iter_result_cards(self, page: Page) -> Iterable[tuple[str, str, Any]]:
+        """Yield each newly loaded card while scrolling through the results."""
+        seen: set[str] = set()
+        last_position = None
         stagnant_steps = 0
-
-        while stagnant_steps < 2:
+        while stagnant_steps < 3:
             self._expand_see_more_buttons(page)
-            page.mouse.wheel(0, 2400)
-            page.wait_for_timeout(900)
-
-            try:
-                cur_height = int(page.evaluate("() => document.body ? document.body.scrollHeight : 0"))
-            except PlaywrightError:
-                cur_height = 0
-            if cur_height <= last_height:
+            new_count = 0
+            for card_html, card_text, locator in self._collect_pinned_post_cards(page):
+                fingerprint = " ".join(card_text.split())
+                if fingerprint in seen:
+                    continue
+                seen.add(fingerprint)
+                new_count += 1
+                yield card_html, card_text, locator
+            position = page.evaluate(
+                "() => [window.scrollY, document.documentElement.scrollHeight, window.innerHeight]"
+            )
+            if not new_count and position == last_position:
                 stagnant_steps += 1
             else:
                 stagnant_steps = 0
-            last_height = cur_height
-
-        self._expand_see_more_buttons(page)
+            last_position = position
+            page.mouse.wheel(0, 1800)
+            page.wait_for_timeout(1000)
 
     def _collect_pinned_post_cards(self, page: Page) -> list[tuple[str, str, Any]]:
         """Pin innermost post cards with data-c2c-card-idx and return (html, text, locator) tuples."""
@@ -1322,19 +1543,10 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                     "LinkedIn session expired (redirected to login). Re-authenticate via Option 2."
                 )
 
-            self._scroll_results(page)
-
-            card_items = self._collect_pinned_post_cards(page)
-            if not card_items:
-                self._save_debug_snapshot(page)
-                summary.warnings.append(
-                    f"No post cards matched on {page.url} (saved snapshot to scratch/debug_last_search.html)."
-                )
-                return summary
+            card_items = self._iter_result_cards(page)
 
             payload_chunks = self._collect_page_payload_chunks(page, self._network_payloads)
             used_urls: set[str] = set()
-            consecutive_old_cards = 0
 
             for card_html, card_text, card_locator in card_items:
                 summary.cards_scanned += 1
@@ -1345,32 +1557,39 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                     card_html=card_html,
                 ):
                     summary.filtered_too_old += 1
-                    consecutive_old_cards += 1
-                    if consecutive_old_cards >= 3:
-                        logger.info(
-                            "Stopping early on '%s' after 3 consecutive posts older than %dh.",
-                            role,
-                            self.max_post_age_hours,
-                        )
-                        break
                     continue
-                consecutive_old_cards = 0
 
                 emails = extract_emails(card_text, card_html)
                 if not emails:
                     continue
                 summary.emails_extracted += len(emails)
 
+                if self.ai_client is not None:
+                    from ai_client import translate_to_english_if_needed
+
+                    card_text, was_translated = translate_to_english_if_needed(
+                        card_text, ai_client=self.ai_client
+                    )
+                    if was_translated:
+                        logger.info("Translated non-English LinkedIn post to English for role '%s'.", role)
+
                 decision = matches_strict_filter(
                     card_text,
                     target_roles=target_roles,
                     exclusion_keywords=exclusion_keywords,
+                    candidate_experience=self._candidate_experience,
+                    candidate_skills=self._candidate_skills,
                 )
                 if not decision.accepted:
-                    if "bench" in decision.reason.lower():
+                    lowered_reason = decision.reason.lower()
+                    if "bench" in lowered_reason:
                         summary.filtered_bench += 1
-                    elif "usa" in decision.reason.lower():
+                    elif "usa" in lowered_reason:
                         summary.filtered_non_usa += 1
+                    elif "experience mismatch" in lowered_reason:
+                        summary.filtered_experience_mismatch += 1
+                    elif "skill mismatch" in lowered_reason:
+                        summary.filtered_skill_mismatch += 1
                     elif decision.status == "mismatched_role":
                         summary.filtered_domain_mismatch += 1
                     else:
@@ -1381,6 +1600,7 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                 if not post_url:
                     post_url = self._fallback_post_url_from_html(card_html)
                 if not post_url:
+                    payload_chunks = self._collect_page_payload_chunks(page, self._network_payloads)
                     post_url = _extract_post_url_from_payloads(
                         payload_chunks, card_html, card_text, emails, used_urls=used_urls
                     )
@@ -1400,12 +1620,18 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
                             "recruiter_email": email_addr,
                             "role": role,
                             "post_url": post_url,
-                            "job_description": " ".join(card_text.split()),
+                            "job_description": extract_job_description(card_text),
                             "email_sent_status": "pending",
                             "timestamp": stamp,
                         }
                     )
                 summary.accepted_count += len(emails)
+
+            if summary.cards_scanned == 0:
+                self._save_debug_snapshot(page)
+                summary.warnings.append(
+                    f"No post cards matched on {page.url} (saved snapshot to scratch/debug_last_search.html)."
+                )
 
         except ScraperAccessError:
             self.close()
@@ -1413,7 +1639,6 @@ class PlaywrightLinkedInProvider(JobOpportunityProvider):
         except PlaywrightError as exc:
             logger.error("Playwright scraping failure for role '%s': %s", role, exc)
             summary.blocked_reason = f"Playwright extraction error: {exc}"
-            return summary
         finally:
             if self._context_depth == 0:
                 self.close()
@@ -1431,12 +1656,20 @@ def scrape_candidate_opportunities(
     search_roles: Iterable[str],
     exclusion_keywords: Iterable[str] | None = None,
     recruiters_path: Path | None = None,
+    candidate_experience: str | float | int | None = None,
+    candidate_skills: Iterable[str] | None = None,
 ) -> list[ScrapeSummary]:
     """Run opportunity search across all target roles for a candidate in one shared session."""
     roles = [r.strip() for r in search_roles if r.strip()]
     results: list[ScrapeSummary] = []
     if not roles:
         return results
+
+    if hasattr(provider, "set_candidate_criteria"):
+        provider.set_candidate_criteria(
+            candidate_experience=candidate_experience,
+            candidate_skills=candidate_skills,
+        )
 
     with provider:
         for idx, role in enumerate(roles):

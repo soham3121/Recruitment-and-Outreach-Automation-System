@@ -12,6 +12,7 @@ from rich.panel import Panel
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
 
+from ai_client import AIClient
 from analytics import generate_analytics_report
 from client_config import (
     CANDIDATE_ROLES,
@@ -19,6 +20,7 @@ from client_config import (
     DEFAULT_EXCLUSION_KEYWORDS,
     delete_candidate,
     get_candidate,
+    get_candidate_skills,
     normalize_candidate_key,
     reload_candidates,
     resolve_resume_path,
@@ -187,10 +189,15 @@ def handle_manage_candidates(_: AppSettings) -> None:
                 "Exclusion keywords (comma-separated)",
                 prev_r.get("exclusion_keywords", list(DEFAULT_EXCLUSION_KEYWORDS)),
             )
+            skills = _prompt_csv_list(
+                "Explicit skills (optional, comma-separated; resume skills are also auto-detected)",
+                prev_r.get("skills", []),
+            )
             role_cfg = {
                 "primary_role": primary_role,
                 "search_roles": search_roles,
                 "exclusion_keywords": exclusions,
+                "skills": skills,
             }
 
             errors, warnings = upsert_candidate(key, profile, role_cfg)
@@ -314,9 +321,11 @@ def handle_search_linkedin(settings: AppSettings) -> None:
             return
 
     headless = not Confirm.ask("Show browser window while searching?", default=False)
+    ai_client = AIClient(settings) if settings.configured_ai_providers() else None
     provider = PlaywrightLinkedInProvider(
         session_path=settings.session_file,
         headless=headless,
+        ai_client=ai_client,
     )
 
     summary_table = Table(title="LinkedIn Search Summary", header_style="bold cyan")
@@ -338,12 +347,15 @@ def handle_search_linkedin(settings: AppSettings) -> None:
                 console.print(f"[yellow]Skipping '{key}': no search_roles configured.[/yellow]")
                 continue
 
+            candidate_skills = get_candidate_skills(CLIENTS[key], role_cfg)
             try:
                 results = scrape_candidate_opportunities(
                     provider=provider,
                     search_roles=search_roles,
                     exclusion_keywords=exclusions,
                     recruiters_path=settings.recruiters_csv,
+                    candidate_experience=CLIENTS[key].get("experience", ""),
+                    candidate_skills=candidate_skills,
                 )
             except ScraperAccessError as exc:
                 console.print(f"[red]Access/session error:[/red] {exc}")
@@ -356,6 +368,8 @@ def handle_search_linkedin(settings: AppSettings) -> None:
                     + res.filtered_domain_mismatch
                     + res.filtered_irrelevant
                     + res.filtered_too_old
+                    + res.filtered_experience_mismatch
+                    + res.filtered_skill_mismatch
                 )
                 summary_table.add_row(
                     CLIENTS[key].get("name", key),

@@ -6,10 +6,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
+from ai_client import AIClient
 from client_config import (
     CANDIDATE_ROLES,
     CLIENTS,
     DEFAULT_EXCLUSION_KEYWORDS,
+    get_candidate_skills,
     reload_candidates,
     resolve_resume_path,
     validate_candidate_profile,
@@ -85,9 +87,11 @@ def run_full_pipeline(
             if not session_status.valid:
                 pipeline_result.session_error = session_status.reason
                 return pipeline_result
+        ai_client = AIClient(settings) if settings.configured_ai_providers() else None
         provider = PlaywrightLinkedInProvider(
             session_path=settings.session_file,
             headless=True,
+            ai_client=ai_client,
         )
 
     with ExitStack() as stack:
@@ -115,11 +119,14 @@ def run_full_pipeline(
 
             if run_scraper and provider is not None and search_roles:
                 try:
+                    candidate_skills = get_candidate_skills(profile, role_cfg)
                     scrape_summaries = scrape_candidate_opportunities(
                         provider=provider,
                         search_roles=search_roles,
                         exclusion_keywords=exclusions,
                         recruiters_path=settings.recruiters_csv,
+                        candidate_experience=profile.get("experience", ""),
+                        candidate_skills=candidate_skills,
                     )
                     cand_res.scraped_inserted = sum(s.inserted_count for s in scrape_summaries)
                 except Exception as exc:

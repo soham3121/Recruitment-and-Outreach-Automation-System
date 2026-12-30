@@ -14,7 +14,7 @@ from docx import Document
 from docx.text.paragraph import Paragraph
 from pypdf import PdfReader
 
-from ai_client import AIClient, DEFAULT_PROVIDER_ORDER
+from ai_client import AIClient, DEFAULT_PROVIDER_ORDER, translate_to_english_if_needed
 from client_config import JD_KEYWORDS
 from customizers import load_customizer_module
 from lock_util import word_com_lock
@@ -537,6 +537,10 @@ def customize_resume(
             f"Could not detect Summary, Experience, or Technical Skills sections in '{source_resume_path.name}'."
         )
 
+    client = ai_client or AIClient(settings)
+    job_description, _ = translate_to_english_if_needed(
+        job_description, settings=settings, ai_client=client
+    )
     matched_keywords = extract_jd_keywords(job_description)
     system_prompt, user_prompt = _build_tailoring_prompts(
         structure=structure,
@@ -544,8 +548,6 @@ def customize_resume(
         candidate_role=candidate_role,
         matched_keywords=matched_keywords,
     )
-
-    client = ai_client or AIClient(settings)
     ai_resp = client.generate_json(
         system_prompt=system_prompt,
         user_prompt=user_prompt,

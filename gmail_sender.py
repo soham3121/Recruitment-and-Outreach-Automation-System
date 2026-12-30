@@ -15,17 +15,19 @@ from email.utils import make_msgid
 from pathlib import Path
 from typing import Any, Callable
 
-from ai_client import AIClient
-from client_config import resolve_resume_path
+from ai_client import AIClient, translate_to_english_if_needed
+from client_config import CANDIDATE_ROLES, get_candidate_skills, resolve_resume_path
 from db_manager import (
     count_emails_sent_today,
     get_pending_recruiters_for_candidate,
     has_contacted_recruiter,
     normalize_email,
     record_email_outreach,
+    update_recruiter_job_description,
     update_recruiter_status,
 )
 from logger_util import get_logger
+from job_text import normalize_job_spacing
 from resume_customizer import (
     convert_docx_to_pdf,
     customize_resume,
@@ -155,7 +157,7 @@ def build_outreach_body(
         if keyword:
             import re
             hook_html = re.sub(re.escape(escape(keyword)), lambda m: f"<b>{m.group(0)}</b>", hook_html, flags=re.IGNORECASE)
-    jd_html = "<br>".join(safe(job_description).splitlines())
+    jd_html = safe(normalize_job_spacing(job_description))
     fields = [("Name", name), ("Email", email), ("Phone", phone)]
     if linkedin:
         fields.append(("LinkedIn", linkedin))
@@ -449,12 +451,73 @@ def _remaining_daily_quota(settings: AppSettings, requested_limit: int | None) -
     return min(daily_remaining, max(requested_limit, 0))
 
 
+def _ensure_english_pending_jds(
+    pending_df: Any,
+    settings: AppSettings,
+    ai_client: AIClient | None = None,
+) -> Any:
+    """Translate any non-English job descriptions in pending/draft rows to English and persist."""
+    if pending_df.empty:
+        return pending_df
+
+    df = pending_df.copy()
+    for idx, row in df.iterrows():
+        jd = str(row["job_description"])
+        translated_jd, was_translated = translate_to_english_if_needed(
+            jd, settings=settings, ai_client=ai_client
+        )
+        if was_translated:
+            cleaned = " ".join(translated_jd.split())
+            df.at[idx, "job_description"] = cleaned
+            update_recruiter_job_description(
+                recruiter_email=str(row["recruiter_email"]),
+                new_job_description=cleaned,
+                role=str(row["role"]),
+                post_url=str(row["post_url"]) or None,
+                recruiters_path=settings.recruiters_csv,
+            )
+    return df
+
+
+def _filter_pending_for_candidate_fit(
+    pending_df: Any,
+    candidate_key: str,
+    candidate_profile: dict[str, Any],
+    target_roles: list[str],
+) -> Any:
+    """Strictly filter pending recruiter rows by candidate experience years and skill sets."""
+    if pending_df.empty:
+        return pending_df
+
+    from linkedin_scraper import matches_experience_requirement, matches_skill_requirements
+
+    role_cfg = dict(CANDIDATE_ROLES.get(candidate_key, {}))
+    if target_roles and not role_cfg.get("search_roles"):
+        role_cfg["search_roles"] = target_roles
+    cand_exp = candidate_profile.get("experience", "")
+    cand_skills = get_candidate_skills(candidate_profile, role_cfg)
+
+    keep_indices = []
+    for idx, row in pending_df.iterrows():
+        jd = str(row["job_description"])
+        exp_ok, _ = matches_experience_requirement(jd, cand_exp)
+        if not exp_ok:
+            continue
+        skills_ok, _ = matches_skill_requirements(jd, cand_skills)
+        if not skills_ok:
+            continue
+        keep_indices.append(idx)
+
+    return pending_df.loc[keep_indices].reset_index(drop=True)
+
+
 def preview_outreach(
     candidate_key: str,
     candidate_profile: dict[str, Any],
     target_roles: list[str],
     settings: AppSettings,
     limit: int | None = None,
+    ai_client: AIClient | None = None,
 ) -> OutreachRunSummary:
     """TEST MODE: Build outreach email previews without sending or mutating databases."""
     candidate_name = str(candidate_profile.get("name", candidate_key)).strip()
@@ -465,6 +528,10 @@ def preview_outreach(
         target_roles=target_roles,
         recruiters_path=settings.recruiters_csv,
         history_path=settings.email_history_csv,
+    )
+    pending_df = _ensure_english_pending_jds(pending_df, settings, ai_client=ai_client)
+    pending_df = _filter_pending_for_candidate_fit(
+        pending_df, candidate_key, candidate_profile, target_roles
     )
     summary.eligible_count = len(pending_df)
     if pending_df.empty:
@@ -549,6 +616,10 @@ def send_approved_outreach(
         target_roles=target_roles,
         recruiters_path=settings.recruiters_csv,
         history_path=settings.email_history_csv,
+    )
+    pending_df = _ensure_english_pending_jds(pending_df, settings, ai_client=ai_client)
+    pending_df = _filter_pending_for_candidate_fit(
+        pending_df, candidate_key, candidate_profile, target_roles
     )
     summary.eligible_count = len(pending_df)
     if pending_df.empty:

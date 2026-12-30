@@ -161,7 +161,7 @@ def test_full_pipeline_test_and_live_modes(
             "experience": "5 Years",
             "resume_candidates": [str(resume_pdf)],
         },
-        {"primary_role": "React Developer", "search_roles": ["React Developer"]},
+        {"primary_role": "React Developer", "search_roles": ["React Developer"], "skills": ["React", "AWS"]},
         config_path=cand_json,
     )
     client_config.upsert_candidate(
@@ -178,7 +178,7 @@ def test_full_pipeline_test_and_live_modes(
             "experience": "6 Years",
             "resume_candidates": [str(resume_pdf)],
         },
-        {"primary_role": "Java Developer", "search_roles": ["Java Developer"]},
+        {"primary_role": "Java Developer", "search_roles": ["Java Developer"], "skills": ["Java", "React", "AWS"]},
         config_path=cand_json,
     )
 
@@ -212,3 +212,118 @@ def test_full_pipeline_test_and_live_modes(
     )
     assert live_res.candidate_results[0].emails_sent == 1
     assert "Global daily limit (1) reached." in live_res.candidate_results[1].skipped_reason
+
+
+def test_strict_experience_and_skill_matching() -> None:
+    from linkedin_scraper import matches_strict_filter
+
+    # Rejects when post requires 10+ years and candidate has 4+ Years
+    high_exp_post = (
+        "Urgent C2C Hiring: Senior Data Scientist in Dallas, TX. "
+        "Experience: 10+ years. Skills: Python, SQL, PyTorch, AWS."
+    )
+    decision_exp = matches_strict_filter(
+        high_exp_post,
+        target_roles=["Data Scientist"],
+        candidate_experience="4+ Years",
+        candidate_skills={"Python", "SQL", "PyTorch", "AWS"},
+    )
+    assert not decision_exp.accepted
+    assert "Experience mismatch" in decision_exp.reason
+
+    # Rejects when post skills don't match candidate's skill set
+    wrong_skills_post = (
+        "Urgent C2C Hiring: Data Engineer in Dallas, TX. "
+        "4+ years experience. Must have Oracle, PL/SQL, Workday, Informatica, Snowflake."
+    )
+    decision_skill = matches_strict_filter(
+        wrong_skills_post,
+        target_roles=["Data Scientist"],
+        candidate_experience="4+ Years",
+        candidate_skills={"Python", "SQL", "PyTorch", "Scikit-learn", "AWS"},
+    )
+    assert not decision_skill.accepted
+    assert "Skill mismatch" in decision_skill.reason
+
+    # Accepts when both years of experience and skill set strictly match
+    matching_post = (
+        "Urgent C2C Hiring: Data Scientist in Dallas, TX. "
+        "3-5 years experience required. Skills: Python, SQL, PyTorch, Scikit-learn, AWS."
+    )
+    decision_ok = matches_strict_filter(
+        matching_post,
+        target_roles=["Data Scientist"],
+        candidate_experience="4+ Years",
+        candidate_skills={"Python", "SQL", "PyTorch", "Scikit-learn", "AWS"},
+    )
+    assert decision_ok.accepted
+
+
+def test_non_english_jd_translation_for_draft_and_scraped_posts(tmp_path: Path) -> None:
+    from ai_client import is_likely_english, translate_to_english_if_needed
+
+    assert is_likely_english("Hiring Senior React Developer in Dallas, TX with 5+ years experience.")
+    assert not is_likely_english(
+        "Buscamos Desarrollador React para contrato remoto en Estados Unidos con 4 años de experiencia."
+    )
+
+    cfg = _make_settings(tmp_path)
+    db_manager.init_databases(cfg.recruiters_csv, cfg.email_history_csv)
+    db_manager.add_recruiter_records(
+        [
+            {
+                "recruiter_name": "Carlos",
+                "recruiter_email": "carlos@us.com",
+                "role": "React Developer",
+                "post_url": "https://linkedin.com/posts/es-1",
+                "job_description": "Buscamos Desarrollador React para contrato C2C en Dallas, TX con 4 años de experiencia y TypeScript.",
+                "email_sent_status": "pending",
+            }
+        ],
+        recruiters_path=cfg.recruiters_csv,
+    )
+
+    class _FakeTranslatorAI:
+        def __init__(self, settings: AppSettings) -> None:
+            self.settings = settings
+
+        def translate_to_english(self, text: str) -> str:
+            return (
+                "Looking for React Developer for C2C contract in Dallas, TX "
+                "with 4 years of experience and TypeScript."
+            )
+
+    # Ensure translation helper works directly
+    translated, did_translate = translate_to_english_if_needed(
+        "Buscamos Desarrollador React con 4 años de experiencia.",
+        ai_client=_FakeTranslatorAI(cfg),  # type: ignore[arg-type]
+    )
+    assert did_translate is True
+    assert "4 years of experience" in translated
+
+    # Fake settings with AI key active for _FakeTranslatorAI
+    cfg_with_ai = AppSettings(
+        **{**cfg.__dict__, "gemini_api_key": "test-key"}
+    )
+    preview = gmail_sender.preview_outreach(
+        candidate_key="cand_one",
+        candidate_profile={
+            "name": "Cand One",
+            "email": "one@example.com",
+            "phone": "555-1111",
+            "location": "Dallas, TX",
+            "relocation": "Yes",
+            "work_auth": "USC",
+            "availability": "Immediate",
+            "experience": "5 Years",
+        },
+        target_roles=["React Developer"],
+        settings=cfg_with_ai,
+        ai_client=_FakeTranslatorAI(cfg_with_ai),  # type: ignore[arg-type]
+    )
+    assert preview.eligible_count == 1
+    assert "TypeScript" in preview.previews[0].matched_keywords
+
+    # Persisted job_description in recruiters.csv is now updated to English
+    rec_df = db_manager.load_recruiters(cfg.recruiters_csv)
+    assert "4 years of experience" in rec_df.iloc[0]["job_description"]

@@ -167,20 +167,38 @@ DOMAIN_MISMATCH_KEYWORDS: dict[str, tuple[str, ...]] = {
     "data": ("data scientist", "machine learning", "ml engineer", "data engineer", "etl developer"),
 }
 
-# 60+ technology keywords used for dynamic email hooking & JD keyword matching
+# Technology & domain keywords used for dynamic email hooking, JD matching, and strict skill filtering
 JD_KEYWORDS: tuple[str, ...] = (
     "Java", "Spring Boot", "Microservices", "REST API", "GraphQL",
-    "Python", "Django", "FastAPI", "Flask", "Pandas",
-    "React", "TypeScript", "JavaScript", "Angular", "Next.js", "Node.js",
-    "HTML5", "CSS3", "Tailwind CSS", "Redux",
+    "Python", "Django", "FastAPI", "Flask", "Pandas", "NumPy", "Scikit-learn",
+    "React", "TypeScript", "JavaScript", "Angular", "Next.js", "Node.js", "React Native",
+    "HTML5", "CSS3", "Tailwind CSS", "Redux", "Palantir Foundry", "Palantir AIP",
     "AWS", "Azure", "GCP", "EC2", "S3", "Lambda", "EKS", "AKS",
     "Docker", "Kubernetes", "Terraform", "Ansible", "Jenkins", "GitHub Actions", "CI/CD",
-    "PostgreSQL", "MySQL", "Oracle", "SQL Server", "MongoDB", "Redis", "Cassandra", "DynamoDB",
+    "PostgreSQL", "MySQL", "Oracle", "PL/SQL", "SQL Server", "MongoDB", "Redis", "Cassandra", "DynamoDB",
     "Kafka", "RabbitMQ", "Spark", "PySpark", "Airflow", "Snowflake", "Databricks", "dbt",
-    "TensorFlow", "PyTorch", "Scikit-learn", "LLM", "LangChain", "RAG",
+    "Microsoft Fabric", "OneLake", "Informatica", "Talend", "Power BI", "Tableau", "ETL", "ELT",
+    "TensorFlow", "PyTorch", "NLP", "Deep Learning", "Machine Learning", "LLM", "LangChain", "LangGraph", "RAG", "GenAI",
+    "SIEM", "Splunk", "QRadar", "Microsoft Sentinel", "SOAR", "CrowdStrike", "IAM", "Okta",
+    "DevSecOps", "Incident Response", "Threat Hunting", "Vulnerability Management", "Nessus", "Qualys",
+    "Palo Alto", "NIST", "ISO 27001", "SOC",
+    "Salesforce", "Apex", "ServiceNow", "Workday", "SAP", "SAP ABAP", "SAP FICO", "SAP HANA",
     "Hibernate", "JPA", "Maven", "Gradle", "JUnit", "Mockito",
-    "Go", "C#", ".NET Core", "SQL", "NoSQL", "Linux", "Git", "Agile", "Scrum",
+    "Golang", "C#", ".NET Core", "ASP.NET", "SQL", "NoSQL", "Linux", "Git", "Agile", "Scrum",
 )
+
+_SKILL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        kw,
+        re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(kw)}(?![A-Za-z0-9_])",
+            0 if kw == "Go" else re.IGNORECASE,
+        ),
+    )
+    for kw in JD_KEYWORDS
+)
+
+_RESUME_TEXT_CACHE: dict[tuple[str, float], str] = {}
 
 # Default sample candidate configuration (matches PDF Section 8.1)
 DEFAULT_CANDIDATE_ROLES: dict[str, dict[str, Any]] = {
@@ -355,11 +373,14 @@ def upsert_candidate(
         "customizer": str(profile.get("customizer", "")).strip(),
     }
     exclusions = role_config.get("exclusion_keywords") or list(DEFAULT_EXCLUSION_KEYWORDS)
-    CANDIDATE_ROLES[key] = {
+    role_entry: dict[str, Any] = {
         "primary_role": str(role_config["primary_role"]).strip(),
         "search_roles": [str(r).strip() for r in role_config["search_roles"] if str(r).strip()],
         "exclusion_keywords": [str(k).strip() for k in exclusions if str(k).strip()],
     }
+    if isinstance(role_config.get("skills"), list):
+        role_entry["skills"] = [str(s).strip() for s in role_config["skills"] if str(s).strip()]
+    CANDIDATE_ROLES[key] = role_entry
     save_candidates(config_path)
     return [], warnings
 
@@ -383,6 +404,78 @@ def resolve_resume_path(profile: dict[str, Any], base_dir: Path | None = None) -
         if resolved.exists() and resolved.is_file():
             return resolved
     return None
+
+
+def extract_skills_from_text(text: str) -> set[str]:
+    """Extract normalized skill names from text using boundary-aware matching."""
+    if not text or not text.strip():
+        return set()
+    return {kw for kw, pattern in _SKILL_PATTERNS if pattern.search(text)}
+
+
+def _read_resume_plain_text(resume_path: Path) -> str:
+    """Extract plain text from a candidate's .docx or .pdf resume (mtime-cached)."""
+    try:
+        mtime = resume_path.stat().st_mtime
+    except OSError:
+        return ""
+
+    cache_key = (str(resume_path.resolve()), mtime)
+    if cache_key in _RESUME_TEXT_CACHE:
+        return _RESUME_TEXT_CACHE[cache_key]
+
+    text = ""
+    suffix = resume_path.suffix.lower()
+    try:
+        if suffix == ".docx":
+            from docx import Document
+
+            doc = Document(str(resume_path))
+            parts: list[str] = [p.text for p in doc.paragraphs if p.text.strip()]
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        if cell.text.strip():
+                            parts.append(cell.text)
+            text = "\n".join(parts)
+        elif suffix == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(resume_path))
+            text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception as exc:
+        logger.warning("Could not extract skills from resume %s: %s", resume_path.name, exc)
+        text = ""
+
+    _RESUME_TEXT_CACHE[cache_key] = text
+    return text
+
+
+def get_candidate_skills(
+    profile: dict[str, Any],
+    role_config: dict[str, Any] | None = None,
+    base_dir: Path | None = None,
+) -> set[str]:
+    """Collect a candidate's skill set from explicit config, target roles, and resume text."""
+    skills: set[str] = set()
+
+    for source in (profile.get("skills"), (role_config or {}).get("skills")):
+        if isinstance(source, (list, tuple, set)):
+            for item in source:
+                cleaned = str(item).strip()
+                if cleaned:
+                    matched = extract_skills_from_text(cleaned)
+                    skills.update(matched or {cleaned})
+
+    role_blob_parts = [str((role_config or {}).get("primary_role", ""))]
+    role_blob_parts.extend(str(r) for r in (role_config or {}).get("search_roles", []))
+    skills.update(extract_skills_from_text(" ".join(role_blob_parts)))
+
+    resume_path = resolve_resume_path(profile, base_dir=base_dir)
+    if resume_path is not None:
+        skills.update(extract_skills_from_text(_read_resume_plain_text(resume_path)))
+
+    return skills
 
 
 reload_candidates()
